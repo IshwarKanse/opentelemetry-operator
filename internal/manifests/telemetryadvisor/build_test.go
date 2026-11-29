@@ -4,6 +4,7 @@
 package telemetryadvisor
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,10 +36,31 @@ func testAdvisor() *v1alpha1.TelemetryAdvisor {
 	}
 }
 
-func testParams(advisor *v1alpha1.TelemetryAdvisor) manifests.Params {
+func testParams(advisor *v1alpha1.TelemetryAdvisor) Params {
 	cfg := config.New()
 	cfg.TelemetryAdvisorImage = testDefaultImage
-	return manifests.Params{Config: cfg, TelemetryAdvisor: advisor}
+	return Params{Params: manifests.Params{Config: cfg, TelemetryAdvisor: advisor}}
+}
+
+// testModelAdvisor returns the test advisor with a model whose API key is in the Secret model-key.
+func testModelAdvisor() *v1alpha1.TelemetryAdvisor {
+	advisor := testAdvisor()
+	advisor.Spec.Model = &v1alpha1.AdvisorModel{
+		Endpoint:          "https://models.example/v1",
+		CredentialsSecret: "model-key",
+	}
+	return advisor
+}
+
+// secretRules returns the rules of role that are about Secrets.
+func secretRules(role *rbacv1.Role) []rbacv1.PolicyRule {
+	var rules []rbacv1.PolicyRule
+	for _, rule := range role.Rules {
+		if slices.Contains(rule.Resources, "secrets") {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
 }
 
 func TestBuild_AdvisorObjects(t *testing.T) {
@@ -110,7 +132,7 @@ func TestBuild_AdvisorObjects(t *testing.T) {
 }
 
 func TestBuild_NoAdvisor(t *testing.T) {
-	_, err := Build(manifests.Params{Config: config.New()})
+	_, err := Build(Params{Params: manifests.Params{Config: config.New()}})
 	require.Error(t, err)
 }
 
@@ -178,48 +200,45 @@ func TestRole_WithoutModelSecret(t *testing.T) {
 			Resources: []string{"telemetryrecommendations", "telemetryrecommendations/status"},
 			Verbs:     []string{"create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"},
 		},
-		{
-			APIGroups: []string{""},
-			Resources: []string{"services/proxy"},
-			Verbs:     []string{"get"},
-		},
 	}, role.Rules)
-	for _, rule := range role.Rules {
-		assert.NotContains(t, rule.Resources, "secrets")
+}
+
+func TestRole_NoServiceProxy(t *testing.T) {
+	params := testParams(testModelAdvisor())
+	params.ModelCredentialsAllowed = true
+
+	for _, rule := range Role(params).Rules {
+		assert.NotContains(t, rule.Resources, "services/proxy")
 	}
 }
 
-func TestRole_WithModelSecret(t *testing.T) {
-	advisor := testAdvisor()
-	advisor.Spec.Model = &v1alpha1.AdvisorModel{
-		Endpoint:          "https://models.example/v1",
-		CredentialsSecret: "model-key",
-	}
+func TestRole_ModelSecretAllowed(t *testing.T) {
+	params := testParams(testModelAdvisor())
+	params.ModelCredentialsAllowed = true
 
-	role := Role(testParams(advisor))
+	role := Role(params)
 
-	var secretRules []rbacv1.PolicyRule
-	for _, rule := range role.Rules {
-		if len(rule.Resources) > 0 && rule.Resources[0] == "secrets" {
-			secretRules = append(secretRules, rule)
-		}
-	}
 	assert.Equal(t, []rbacv1.PolicyRule{{
 		APIGroups:     []string{""},
 		Resources:     []string{"secrets"},
 		ResourceNames: []string{"model-key"},
 		Verbs:         []string{"get"},
-	}}, secretRules)
-	assert.Len(t, role.Rules, 5)
+	}}, secretRules(role))
+	assert.Len(t, role.Rules, 4)
+}
+
+func TestRole_ModelSecretNotAllowed(t *testing.T) {
+	// The Secret is missing, or not labeled for this advisor.
+	role := Role(testParams(testModelAdvisor()))
+
+	assert.Empty(t, secretRules(role))
 }
 
 func TestRole_ModelWithoutSecretName(t *testing.T) {
 	advisor := testAdvisor()
 	advisor.Spec.Model = &v1alpha1.AdvisorModel{Endpoint: "https://models.example/v1"}
+	params := testParams(advisor)
+	params.ModelCredentialsAllowed = true
 
-	role := Role(testParams(advisor))
-
-	for _, rule := range role.Rules {
-		assert.NotContains(t, rule.Resources, "secrets")
-	}
+	assert.Empty(t, secretRules(Role(params)))
 }

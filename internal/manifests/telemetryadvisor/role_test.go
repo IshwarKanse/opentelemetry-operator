@@ -13,8 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
-
-	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 )
 
 // TestRole_OperatorHoldsEveryPermission checks that the operator's ClusterRole, generated from
@@ -27,14 +25,14 @@ func TestRole_OperatorHoldsEveryPermission(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(data, &operator))
 	require.NotEmpty(t, operator.Rules)
 
-	withSecret := testAdvisor()
-	withSecret.Spec.Model = &v1alpha1.AdvisorModel{Endpoint: "https://models.example/v1", CredentialsSecret: "model-key"}
-	for name, advisor := range map[string]*v1alpha1.TelemetryAdvisor{
-		"without a model Secret": testAdvisor(),
+	withSecret := testParams(testModelAdvisor())
+	withSecret.ModelCredentialsAllowed = true
+	for name, params := range map[string]Params{
+		"without a model Secret": testParams(testAdvisor()),
 		"with a model Secret":    withSecret,
 	} {
 		t.Run(name, func(t *testing.T) {
-			role := Role(testParams(advisor))
+			role := Role(params)
 			for _, rule := range role.Rules {
 				for _, group := range rule.APIGroups {
 					for _, resource := range rule.Resources {

@@ -10,12 +10,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 )
 
 // Deployment returns the Deployment that runs one replica of the advisor.
-func Deployment(params manifests.Params) *appsv1.Deployment {
+func Deployment(params Params) *appsv1.Deployment {
 	advisor := params.TelemetryAdvisor
 	meta := objectMeta(params)
 	return &appsv1.Deployment{

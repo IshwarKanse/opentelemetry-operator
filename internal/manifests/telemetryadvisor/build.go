@@ -28,14 +28,28 @@ const (
 	PortName = "otlp-grpc"
 	// Port is the port on which the advisor receives OTLP over gRPC. The collectors' tap sends to it.
 	Port = telemetrypolicy.AdvisorPort
+	// ModelCredentialsLabel is the label that a Secret named by spec.model.credentialsSecret must
+	// carry, set to the advisor's name, for the advisor to be allowed to read it. The label shows
+	// that the Secret's owner meant it for that advisor: whoever writes a TelemetryAdvisor also
+	// chooses the model endpoint the key is sent to.
+	ModelCredentialsLabel = "opentelemetry.io/telemetry-advisor"
 )
 
+// Params holds what the objects of an advisor's workload are built from.
+type Params struct {
+	manifests.Params
+	// ModelCredentialsAllowed is true when the Secret named by spec.model.credentialsSecret exists
+	// and carries ModelCredentialsLabel set to the advisor's name. Only then does the advisor's
+	// Role allow reading that Secret. The controller resolves it.
+	ModelCredentialsAllowed bool
+}
+
 // Build returns the objects of the workload of params.TelemetryAdvisor, each controlled by it.
-func Build(params manifests.Params) ([]client.Object, error) {
+func Build(params Params) ([]client.Object, error) {
 	if params.TelemetryAdvisor == nil {
 		return nil, errors.New("no TelemetryAdvisor to build the workload of")
 	}
-	factories := []manifests.K8sManifestFactory[manifests.Params]{
+	factories := []manifests.K8sManifestFactory[Params]{
 		manifests.FactoryWithoutError(ServiceAccount),
 		manifests.FactoryWithoutError(Role),
 		manifests.FactoryWithoutError(RoleBinding),
@@ -59,7 +73,7 @@ func Build(params manifests.Params) ([]client.Object, error) {
 }
 
 // image returns the advisor's image: spec.image, or the operator's default.
-func image(params manifests.Params) string {
+func image(params Params) string {
 	if params.TelemetryAdvisor.Spec.Image != "" {
 		return params.TelemetryAdvisor.Spec.Image
 	}
@@ -67,7 +81,7 @@ func image(params manifests.Params) string {
 }
 
 // objectMeta returns the name, namespace and labels shared by the advisor's objects.
-func objectMeta(params manifests.Params) metav1.ObjectMeta {
+func objectMeta(params Params) metav1.ObjectMeta {
 	advisor := params.TelemetryAdvisor
 	name := naming.TelemetryAdvisor(advisor.Name)
 	return metav1.ObjectMeta{
@@ -78,6 +92,6 @@ func objectMeta(params manifests.Params) metav1.ObjectMeta {
 }
 
 // selectorLabels returns the labels that select the advisor's pods.
-func selectorLabels(params manifests.Params) map[string]string {
+func selectorLabels(params Params) map[string]string {
 	return manifestutils.SelectorLabels(params.TelemetryAdvisor.ObjectMeta, ComponentTelemetryAdvisor)
 }

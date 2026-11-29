@@ -189,8 +189,8 @@ func TestTelemetryAdvisorUpdateStatus_RetriesOnConflict(t *testing.T) {
 	r := NewTelemetryAdvisorReconciler(cl, reconcilerTestScheme, config.New(), logr.Discard())
 
 	members := []v1alpha1.AdvisorCollectorStatus{{Name: "agent"}, {Name: "gw", Conflict: "other"}}
-	ready := advisorReadyCondition(nil, nil)
-	require.NoError(t, r.updateStatus(t.Context(), client.ObjectKeyFromObject(advisor), members, ready))
+	conditions := []metav1.Condition{advisorReadyCondition(nil, nil)}
+	require.NoError(t, r.updateStatus(t.Context(), client.ObjectKeyFromObject(advisor), members, conditions, nil))
 
 	got := &v1alpha1.TelemetryAdvisor{}
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(advisor), got))
@@ -226,8 +226,68 @@ func TestTelemetryAdvisorUpdateStatus_SkipsUnchanged(t *testing.T) {
 	r := NewTelemetryAdvisorReconciler(cl, reconcilerTestScheme, config.New(), logr.Discard())
 	members := []v1alpha1.AdvisorCollectorStatus{{Name: "gw"}}
 
-	require.NoError(t, r.updateStatus(t.Context(), client.ObjectKeyFromObject(advisor), members, advisorReadyCondition(nil, nil)))
-	require.NoError(t, r.updateStatus(t.Context(), client.ObjectKeyFromObject(advisor), members, advisorReadyCondition(nil, nil)))
+	conditions := []metav1.Condition{advisorReadyCondition(nil, nil)}
+	require.NoError(t, r.updateStatus(t.Context(), client.ObjectKeyFromObject(advisor), members, conditions, nil))
+	require.NoError(t, r.updateStatus(t.Context(), client.ObjectKeyFromObject(advisor), members, conditions, nil))
 
 	assert.Equal(t, 1, writes)
+}
+
+func TestTelemetryAdvisorUpdateStatus_RemovesConditions(t *testing.T) {
+	advisor := &v1alpha1.TelemetryAdvisor{
+		ObjectMeta: metav1.ObjectMeta{Name: "advisor", Namespace: "ns-a"},
+		Status: v1alpha1.TelemetryAdvisorStatus{Conditions: []metav1.Condition{{
+			Type: "ModelReady", Status: metav1.ConditionTrue, Reason: "CredentialsLabelled", LastTransitionTime: metav1.Now(),
+		}}},
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(reconcilerTestScheme).
+		WithObjects(advisor).
+		WithStatusSubresource(&v1alpha1.TelemetryAdvisor{}).
+		Build()
+	r := NewTelemetryAdvisorReconciler(cl, reconcilerTestScheme, config.New(), logr.Discard())
+
+	conditions := []metav1.Condition{advisorReadyCondition(nil, nil)}
+	require.NoError(t, r.updateStatus(t.Context(), client.ObjectKeyFromObject(advisor), nil, conditions, []string{"ModelReady"}))
+
+	got := &v1alpha1.TelemetryAdvisor{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(advisor), got))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, "ModelReady"))
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, "Ready"))
+}
+
+func TestModelReadyCondition(t *testing.T) {
+	advisor := v1alpha1.TelemetryAdvisor{
+		ObjectMeta: metav1.ObjectMeta{Name: "advisor", Namespace: "ns-a"},
+		Spec: v1alpha1.TelemetryAdvisorSpec{Model: &v1alpha1.AdvisorModel{
+			Endpoint:          "https://models.example/v1",
+			CredentialsSecret: "model-key",
+		}},
+	}
+	secret := func(labels map[string]string) *metav1.PartialObjectMetadata {
+		return &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "model-key", Namespace: "ns-a", Labels: labels}}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		secret  *metav1.PartialObjectMetadata
+		allowed bool
+		status  metav1.ConditionStatus
+		reason  string
+		message string
+	}{
+		{name: "missing", status: metav1.ConditionFalse, reason: "CredentialsNotLabelled", message: "does not exist"},
+		{name: "unlabeled", secret: secret(nil), status: metav1.ConditionFalse, reason: "CredentialsNotLabelled", message: "opentelemetry.io/telemetry-advisor=advisor"},
+		{name: "labeled for another advisor", secret: secret(map[string]string{"opentelemetry.io/telemetry-advisor": "other"}), status: metav1.ConditionFalse, reason: "CredentialsNotLabelled", message: "opentelemetry.io/telemetry-advisor=advisor"},
+		{name: "labeled for this advisor", secret: secret(map[string]string{"opentelemetry.io/telemetry-advisor": "advisor"}), allowed: true, status: metav1.ConditionTrue, reason: "CredentialsLabelled", message: "model-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed, condition := modelReadyCondition(advisor, tc.secret)
+			assert.Equal(t, tc.allowed, allowed)
+			assert.Equal(t, "ModelReady", condition.Type)
+			assert.Equal(t, tc.status, condition.Status)
+			assert.Equal(t, tc.reason, condition.Reason)
+			assert.Contains(t, condition.Message, tc.message)
+		})
+	}
 }

@@ -6,6 +6,7 @@ package controllers_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -188,7 +189,7 @@ func TestTelemetryAdvisorReconciler_MembershipKeepsWorkloadFields(t *testing.T) 
 		assert.Equal(c, v1alpha1.AdvisorCollectorStatus{Name: "gw-b"}, a.Status.Collectors[1])
 	})
 
-	// A relabelled collector leaves the advisor.
+	// A relabeled collector leaves the advisor.
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &v1beta1.OpenTelemetryCollector{}
 		if err := k8sClient.Get(t.Context(), client.ObjectKeyFromObject(gwA), latest); err != nil {
@@ -203,38 +204,70 @@ func TestTelemetryAdvisorReconciler_MembershipKeepsWorkloadFields(t *testing.T) 
 	})
 }
 
-func TestTelemetryAdvisorReconciler_ModelSecretInRole(t *testing.T) {
+// The advisor's Role allows reading the model credentials Secret only when the Secret is labeled
+// for the advisor (R41): whoever writes the advisor also chooses the endpoint the key is sent to.
+func TestTelemetryAdvisorReconciler_ModelSecretUnlabelled(t *testing.T) {
 	ns := startTelemetryAdvisorManager(t)
-	advisor := newAdvisorTestAdvisor("advisor", ns, nil)
-	advisor.Spec.Model = &v1alpha1.AdvisorModel{Endpoint: "https://models.example/v1", CredentialsSecret: "model-key"}
+	secret := newAdvisorTestSecret("model-key", ns, nil)
+	createForTest(t, secret)
+	advisor := newAdvisorTestModelAdvisor("advisor", ns, "model-key")
 	createForTest(t, advisor)
 
-	key := client.ObjectKey{Namespace: ns, Name: naming.TelemetryAdvisor("advisor")}
-	requireRole := func(check func(c *assert.CollectT, secretRules []rbacv1.PolicyRule)) {
-		t.Helper()
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			role := &rbacv1.Role{}
-			if !assert.NoError(c, k8sClient.Get(context.Background(), key, role)) {
-				return
-			}
-			var secretRules []rbacv1.PolicyRule
-			for _, rule := range role.Rules {
-				for _, resource := range rule.Resources {
-					if resource == "secrets" {
-						secretRules = append(secretRules, rule)
-					}
-				}
-			}
-			check(c, secretRules)
-		}, policyTestTimeout, policyTestInterval)
-	}
-	requireRole(func(c *assert.CollectT, secretRules []rbacv1.PolicyRule) {
-		if assert.Len(c, secretRules, 1) {
-			assert.Equal(c, []string{"model-key"}, secretRules[0].ResourceNames)
-			assert.Equal(c, []string{"get"}, secretRules[0].Verbs)
+	requireAdvisorStatus(t, advisor, func(c *assert.CollectT, a *v1alpha1.TelemetryAdvisor) {
+		condition := assertAdvisorCondition(c, a, "ModelReady", metav1.ConditionFalse, "CredentialsNotLabelled")
+		if condition != nil {
+			assert.Contains(c, condition.Message, "opentelemetry.io/telemetry-advisor=advisor")
 		}
 	})
+	requireAdvisorSecretRules(t, ns, func(c *assert.CollectT, rules []rbacv1.PolicyRule) {
+		assert.Empty(c, rules)
+	})
 
+	// Labeling the Secret later lets the advisor read it.
+	labelAdvisorTestSecret(t, secret, "advisor")
+
+	requireAdvisorSecretRules(t, ns, func(c *assert.CollectT, rules []rbacv1.PolicyRule) {
+		if assert.Len(c, rules, 1) {
+			assert.Equal(c, []string{"model-key"}, rules[0].ResourceNames)
+			assert.Equal(c, []string{"get"}, rules[0].Verbs)
+		}
+	})
+	requireAdvisorStatus(t, advisor, func(c *assert.CollectT, a *v1alpha1.TelemetryAdvisor) {
+		assertAdvisorCondition(c, a, "ModelReady", metav1.ConditionTrue, "CredentialsLabelled")
+	})
+}
+
+func TestTelemetryAdvisorReconciler_ModelSecretLabelledForAnotherAdvisor(t *testing.T) {
+	ns := startTelemetryAdvisorManager(t)
+	createForTest(t, newAdvisorTestSecret("model-key", ns, map[string]string{"opentelemetry.io/telemetry-advisor": "other"}))
+	advisor := newAdvisorTestModelAdvisor("advisor", ns, "model-key")
+	createForTest(t, advisor)
+
+	requireAdvisorStatus(t, advisor, func(c *assert.CollectT, a *v1alpha1.TelemetryAdvisor) {
+		assertAdvisorCondition(c, a, "ModelReady", metav1.ConditionFalse, "CredentialsNotLabelled")
+	})
+	requireAdvisorSecretRules(t, ns, func(c *assert.CollectT, rules []rbacv1.PolicyRule) {
+		assert.Empty(c, rules)
+	})
+}
+
+func TestTelemetryAdvisorReconciler_ModelSecretLabelledForThisAdvisor(t *testing.T) {
+	ns := startTelemetryAdvisorManager(t)
+	createForTest(t, newAdvisorTestSecret("model-key", ns, map[string]string{"opentelemetry.io/telemetry-advisor": "advisor"}))
+	advisor := newAdvisorTestModelAdvisor("advisor", ns, "model-key")
+	createForTest(t, advisor)
+
+	requireAdvisorSecretRules(t, ns, func(c *assert.CollectT, rules []rbacv1.PolicyRule) {
+		if assert.Len(c, rules, 1) {
+			assert.Equal(c, []string{"model-key"}, rules[0].ResourceNames)
+			assert.Equal(c, []string{"get"}, rules[0].Verbs)
+		}
+	})
+	requireAdvisorStatus(t, advisor, func(c *assert.CollectT, a *v1alpha1.TelemetryAdvisor) {
+		assertAdvisorCondition(c, a, "ModelReady", metav1.ConditionTrue, "CredentialsLabelled")
+	})
+
+	// Without a model, the Role loses the rule and the advisor the condition.
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current := &v1alpha1.TelemetryAdvisor{}
 		if err := k8sClient.Get(t.Context(), client.ObjectKeyFromObject(advisor), current); err != nil {
@@ -244,9 +277,29 @@ func TestTelemetryAdvisorReconciler_ModelSecretInRole(t *testing.T) {
 		return k8sClient.Update(t.Context(), current)
 	}))
 
-	requireRole(func(c *assert.CollectT, secretRules []rbacv1.PolicyRule) {
-		assert.Empty(c, secretRules)
+	requireAdvisorSecretRules(t, ns, func(c *assert.CollectT, rules []rbacv1.PolicyRule) {
+		assert.Empty(c, rules)
 	})
+	requireAdvisorStatus(t, advisor, func(c *assert.CollectT, a *v1alpha1.TelemetryAdvisor) {
+		assert.Nil(c, meta.FindStatusCondition(a.Status.Conditions, "ModelReady"))
+	})
+}
+
+func TestTelemetryAdvisorReconciler_NoServiceProxyInRole(t *testing.T) {
+	ns := startTelemetryAdvisorManager(t)
+	createForTest(t, newAdvisorTestAdvisor("advisor", ns, nil))
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		role := &rbacv1.Role{}
+		key := client.ObjectKey{Namespace: ns, Name: naming.TelemetryAdvisor("advisor")}
+		if !assert.NoError(c, k8sClient.Get(context.Background(), key, role)) {
+			return
+		}
+		assert.NotEmpty(c, role.Rules)
+		for _, rule := range role.Rules {
+			assert.NotContains(c, rule.Resources, "services/proxy")
+		}
+	}, policyTestTimeout, policyTestInterval)
 }
 
 // startTelemetryAdvisorManager starts a manager that runs the TelemetryAdvisor reconciler, as the
@@ -310,11 +363,67 @@ func requireAdvisorStatus(t *testing.T, advisor *v1alpha1.TelemetryAdvisor, chec
 // assertAdvisorReady asserts that the advisor has a Ready condition with status and reason,
 // observed at the advisor's generation.
 func assertAdvisorReady(c *assert.CollectT, a *v1alpha1.TelemetryAdvisor, status metav1.ConditionStatus, reason string) {
-	condition := meta.FindStatusCondition(a.Status.Conditions, "Ready")
-	if !assert.NotNil(c, condition, "no Ready condition") {
-		return
+	assertAdvisorCondition(c, a, "Ready", status, reason)
+}
+
+// assertAdvisorCondition asserts that the advisor has a condition of conditionType with status
+// and reason, observed at the advisor's generation, and returns it.
+func assertAdvisorCondition(c *assert.CollectT, a *v1alpha1.TelemetryAdvisor, conditionType string, status metav1.ConditionStatus, reason string) *metav1.Condition {
+	condition := meta.FindStatusCondition(a.Status.Conditions, conditionType)
+	if !assert.NotNil(c, condition, "no %s condition", conditionType) {
+		return nil
 	}
-	assert.Equal(c, status, condition.Status)
-	assert.Equal(c, reason, condition.Reason)
-	assert.Equal(c, a.Generation, condition.ObservedGeneration)
+	assert.Equal(c, status, condition.Status, "status of condition %s", conditionType)
+	assert.Equal(c, reason, condition.Reason, "reason of condition %s", conditionType)
+	assert.Equal(c, a.Generation, condition.ObservedGeneration, "observed generation of condition %s", conditionType)
+	return condition
+}
+
+// newAdvisorTestModelAdvisor returns an advisor in namespace, selecting every collector, whose
+// model API key is in the Secret named secret.
+func newAdvisorTestModelAdvisor(name, namespace, secret string) *v1alpha1.TelemetryAdvisor {
+	advisor := newAdvisorTestAdvisor(name, namespace, nil)
+	advisor.Spec.Model = &v1alpha1.AdvisorModel{Endpoint: "https://models.example/v1", CredentialsSecret: secret}
+	return advisor
+}
+
+// newAdvisorTestSecret returns a Secret in namespace with labels and a placeholder API key.
+func newAdvisorTestSecret(name, namespace string, labels map[string]string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
+		StringData: map[string]string{"api-key": "placeholder"},
+	}
+}
+
+// labelAdvisorTestSecret labels secret for the advisor named advisor.
+func labelAdvisorTestSecret(t *testing.T, secret *corev1.Secret, advisor string) {
+	t.Helper()
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &corev1.Secret{}
+		if err := k8sClient.Get(t.Context(), client.ObjectKeyFromObject(secret), current); err != nil {
+			return err
+		}
+		current.Labels = map[string]string{"opentelemetry.io/telemetry-advisor": advisor}
+		return k8sClient.Update(t.Context(), current)
+	}))
+}
+
+// requireAdvisorSecretRules waits until check passes for the rules about Secrets of the Role of
+// the advisor named "advisor" in namespace.
+func requireAdvisorSecretRules(t *testing.T, namespace string, check func(c *assert.CollectT, rules []rbacv1.PolicyRule)) {
+	t.Helper()
+	key := client.ObjectKey{Namespace: namespace, Name: naming.TelemetryAdvisor("advisor")}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		role := &rbacv1.Role{}
+		if !assert.NoError(c, k8sClient.Get(context.Background(), key, role)) {
+			return
+		}
+		var rules []rbacv1.PolicyRule
+		for _, rule := range role.Rules {
+			if slices.Contains(rule.Resources, "secrets") {
+				rules = append(rules, rule)
+			}
+		}
+		check(c, rules)
+	}, policyTestTimeout, policyTestInterval)
 }

@@ -36,12 +36,6 @@ rules:
   - watch
 - apiGroups:
   - ""
-  resources:
-  - services/proxy
-  verbs:
-  - get
-- apiGroups:
-  - ""
   - events.k8s.io
   resources:
   - events
