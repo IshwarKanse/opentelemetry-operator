@@ -90,8 +90,9 @@ func TestTelemetryPolicy_RejectsLogAndTraceTogether(t *testing.T) {
 
 func TestTelemetryPolicy_RejectsMatcherWithTwoMatchKeys(t *testing.T) {
 	policy := newTestLogTelemetryPolicy("telemetrypolicy-two-match-keys")
+	exact := "GET /healthz"
 	regex := ".*healthz.*"
-	policy.Spec.Policy.Log.Match[0].Regex = &regex
+	policy.Spec.Policy.Log.Match[0] = v1alpha1.Matcher{LogField: "body", Exact: &exact, Regex: &regex}
 
 	requireInvalid(t, createTelemetryPolicy(t, policy),
 		"exactly one of exact, regex, startsWith, endsWith, contains or exists must be set")
