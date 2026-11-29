@@ -69,6 +69,13 @@ var (
 		featuregate.WithRegisterDescription("enables the TelemetryPolicy controller, which applies telemetry policies to the configuration of the collectors they select"),
 		featuregate.WithRegisterFromVersion("v0.165.0"),
 	)
+	// EnableTelemetryAdvisor is the feature gate that enables the TelemetryAdvisor controller.
+	EnableTelemetryAdvisor = featuregate.GlobalRegistry().MustRegister(
+		"operator.telemetryadvisor",
+		featuregate.StageAlpha,
+		featuregate.WithRegisterDescription("enables the TelemetryAdvisor controller, which runs the telemetry advisor for the collectors that TelemetryAdvisor resources select; the advisor publishes its findings as TelemetryRecommendation resources"),
+		featuregate.WithRegisterFromVersion("v0.165.0"),
+	)
 	// UseCollectorDefaultTelemetryShape, when enabled (stable, always on), makes
 	// the operator-injected Prometheus telemetry reader use collector defaults
 	// for without_type_suffix, without_units, and without_scope_info — metric
