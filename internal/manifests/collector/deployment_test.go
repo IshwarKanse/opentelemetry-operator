@@ -13,10 +13,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
 	"github.com/open-telemetry/opentelemetry-operator/internal/config"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/manifestutils"
+	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
 )
 
 var testTolerationValues = []v1.Toleration{
@@ -1149,4 +1151,72 @@ func TestDeploymentRevisionHistoryLimit(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, d2.Spec.RevisionHistoryLimit)
 	assert.Equal(t, limit, *d2.Spec.RevisionHistoryLimit)
+}
+
+func TestVolumes_ConfigMapNameMatchesWithTelemetryPolicy(t *testing.T) {
+	setTelemetryPolicyGate(t, true)
+	configVolumeConfigMap := func(t *testing.T, volumes []v1.Volume) string {
+		t.Helper()
+		for _, volume := range volumes {
+			if volume.Name == naming.ConfigMapVolume() {
+				require.NotNil(t, volume.ConfigMap)
+				return volume.ConfigMap.Name
+			}
+		}
+		require.Fail(t, "no config volume")
+		return ""
+	}
+	workloads := []struct {
+		name    string
+		volumes func(manifests.Params) ([]v1.Volume, error)
+	}{
+		{name: "deployment", volumes: func(p manifests.Params) ([]v1.Volume, error) {
+			d, err := Deployment(p)
+			if err != nil {
+				return nil, err
+			}
+			return d.Spec.Template.Spec.Volumes, nil
+		}},
+		{name: "statefulset", volumes: func(p manifests.Params) ([]v1.Volume, error) {
+			s, err := StatefulSet(p)
+			if err != nil {
+				return nil, err
+			}
+			return s.Spec.Template.Spec.Volumes, nil
+		}},
+		{name: "daemonset", volumes: func(p manifests.Params) ([]v1.Volume, error) {
+			d, err := DaemonSet(p)
+			if err != nil {
+				return nil, err
+			}
+			return d.Spec.Template.Spec.Volumes, nil
+		}},
+	}
+
+	for _, workload := range workloads {
+		t.Run(workload.name, func(t *testing.T) {
+			noPolicyParams := logsPipelineParams(t)
+			noPolicyConfigMap, err := ConfigMap(noPolicyParams)
+			require.NoError(t, err)
+			noPolicyVolumes, err := workload.volumes(noPolicyParams)
+			require.NoError(t, err)
+			require.Equal(t, noPolicyConfigMap.Name, configVolumeConfigMap(t, noPolicyVolumes))
+
+			params := logsPipelineParams(t)
+			params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{dropLogsPolicyFor("drop-debug", "^DEBUG")}
+			specHash, err := manifestutils.GetConfigMapSHA(params.OtelCol.Spec.Config)
+			require.NoError(t, err)
+
+			configMap, err := ConfigMap(params)
+			require.NoError(t, err)
+			volumes, err := workload.volumes(params)
+			require.NoError(t, err)
+
+			assert.Equal(t, configMap.Name, configVolumeConfigMap(t, volumes))
+			assert.NotEqual(t, noPolicyConfigMap.Name, configMap.Name)
+			afterHash, err := manifestutils.GetConfigMapSHA(params.OtelCol.Spec.Config)
+			require.NoError(t, err)
+			assert.Equal(t, specHash, afterHash, "building the workload must not modify the collector")
+		})
+	}
 }

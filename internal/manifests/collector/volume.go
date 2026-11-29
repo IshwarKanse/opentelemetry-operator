@@ -5,25 +5,27 @@
 package collector
 
 import (
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
-	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
-	"github.com/open-telemetry/opentelemetry-operator/internal/components"
-	"github.com/open-telemetry/opentelemetry-operator/internal/config"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/manifestutils"
 	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
-	"github.com/open-telemetry/opentelemetry-operator/internal/otelconfig"
 )
 
-// Volumes builds the volumes for the given instance, including the config map volume.
-func Volumes(cfg config.Config, otelcol v1beta1.OpenTelemetryCollector, ta *v1alpha1.TargetAllocator) []corev1.Volume {
-	collectorCfg := otelcol.Spec.Config.DeepCopy()
-	if cfg.Internal.OperandTLSProfile != nil {
-		_, _ = otelconfig.ApplyDefaults(collectorCfg, logr.Discard(), components.WithTLSProfile(cfg.Internal.OperandTLSProfile))
+// Volumes builds the volumes for the given instance, including the config map volume. The config
+// map volume names the ConfigMap that ConfigMap builds, so both hash the same effective config.
+func Volumes(params manifests.Params) ([]corev1.Volume, error) {
+	cfg := params.Config
+	otelcol := params.OtelCol
+	ta := params.TargetAllocator
+	collectorCfg, _, err := EffectiveConfig(params)
+	if err != nil {
+		return nil, err
 	}
-	hash, _ := manifestutils.GetConfigMapSHA(*collectorCfg)
+	hash, err := manifestutils.GetConfigMapSHA(collectorCfg)
+	if err != nil {
+		return nil, err
+	}
 	configMapName := naming.ConfigMap(otelcol.Name, hash)
 	volumes := []corev1.Volume{{
 		Name: naming.ConfigMapVolume(),
@@ -62,5 +64,5 @@ func Volumes(cfg config.Config, otelcol v1beta1.OpenTelemetryCollector, ta *v1al
 		}
 	}
 
-	return volumes
+	return volumes, nil
 }

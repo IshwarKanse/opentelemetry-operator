@@ -19,7 +19,8 @@ type TelemetryPolicySpec struct {
 	TargetRefs []TelemetryTargetRef `json:"targetRefs,omitempty"`
 
 	// Selector selects, by label, the OpenTelemetry collectors in the policy's namespace
-	// that the policy applies to. Exactly one of targetRefs or selector must be set.
+	// that the policy applies to. An empty selector selects every collector in the namespace.
+	// Exactly one of targetRefs or selector must be set.
 	// +optional
 	Selector *metav1.LabelSelector `json:"selector,omitempty"`
 

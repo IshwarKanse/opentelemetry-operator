@@ -5,16 +5,16 @@ package collector
 
 import (
 	"path/filepath"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/open-telemetry/opentelemetry-operator/internal/components"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/manifestutils"
 	ta "github.com/open-telemetry/opentelemetry-operator/internal/manifests/targetallocator/adapters"
 	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
-	"github.com/open-telemetry/opentelemetry-operator/internal/otelconfig"
+	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
 	"github.com/open-telemetry/opentelemetry-operator/pkg/constants"
 )
 
@@ -22,16 +22,11 @@ func ConfigMap(params manifests.Params) (*corev1.ConfigMap, error) {
 	// Create a deep copy of the collector to avoid modifying the original
 	otelCol := params.OtelCol.DeepCopy()
 
-	// Apply TLS defaults at reconciliation time if configured.
-	// This ensures collectors get updated TLS settings when the operator restarts
-	// after a cluster TLS profile change, without requiring CR updates.
-	if params.Config.Internal.OperandTLSProfile != nil {
-		_, err := otelconfig.ApplyDefaults(&otelCol.Spec.Config, params.Log, components.WithTLSProfile(params.Config.Internal.OperandTLSProfile))
-		if err != nil {
-			params.Log.Error(err, "failed to apply TLS defaults to collector config")
-			return nil, err
-		}
+	effectiveConfig, outcomes, err := EffectiveConfig(params)
+	if err != nil {
+		return nil, err
 	}
+	otelCol.Spec.Config = effectiveConfig
 
 	hash, err := manifestutils.GetConfigMapSHA(otelCol.Spec.Config)
 	if err != nil {
@@ -44,6 +39,9 @@ func ConfigMap(params manifests.Params) (*corev1.ConfigMap, error) {
 	annotations, err := manifestutils.Annotations(*otelCol, params.Config.AnnotationsFilter)
 	if err != nil {
 		return nil, err
+	}
+	if applied := appliedPolicies(outcomes); len(applied) > 0 {
+		annotations[telemetrypolicy.AnnotationAppliedPolicies] = strings.Join(applied, ",")
 	}
 
 	replaceCfgOpts := []ta.TAOption{}
@@ -74,4 +72,15 @@ func ConfigMap(params manifests.Params) (*corev1.ConfigMap, error) {
 			"collector.yaml": replacedConf,
 		},
 	}, nil
+}
+
+// appliedPolicies returns the names of the applied policies, in apply order.
+func appliedPolicies(outcomes []telemetrypolicy.Outcome) []string {
+	var names []string
+	for _, o := range outcomes {
+		if o.Applied {
+			names = append(names, o.Policy)
+		}
+	}
+	return names
 }

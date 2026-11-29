@@ -28,6 +28,11 @@ func StatefulSet(params manifests.Params) (*appsv1.StatefulSet, error) {
 		return nil, err
 	}
 
+	volumes, err := Volumes(params)
+	if err != nil {
+		return nil, err
+	}
+
 	serviceName := params.OtelCol.Spec.ServiceName
 	if serviceName == "" {
 		serviceName = naming.HeadlessService(params.OtelCol.Name)
@@ -59,7 +64,7 @@ func StatefulSet(params manifests.Params) (*appsv1.StatefulSet, error) {
 					ServiceAccountName:            ServiceAccountName(params.OtelCol),
 					InitContainers:                params.OtelCol.Spec.InitContainers,
 					Containers:                    append([]corev1.Container{Container(params.Config, params.Log, params.OtelCol, true, params.TargetAllocator)}, params.OtelCol.Spec.AdditionalContainers...),
-					Volumes:                       Volumes(params.Config, params.OtelCol, params.TargetAllocator),
+					Volumes:                       volumes,
 					DNSPolicy:                     manifestutils.GetDNSPolicy(params.OtelCol.Spec.HostNetwork, params.OtelCol.Spec.PodDNSConfig, params.OtelCol.Spec.DNSPolicy),
 					DNSConfig:                     &params.OtelCol.Spec.PodDNSConfig,
 					HostNetwork:                   params.OtelCol.Spec.HostNetwork,

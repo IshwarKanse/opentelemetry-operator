@@ -6,8 +6,11 @@ package collector
 import (
 	"testing"
 
+	go_yaml "github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	colfg "go.opentelemetry.io/collector/featuregate"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
@@ -15,8 +18,11 @@ import (
 	"github.com/open-telemetry/opentelemetry-operator/internal/autodetect/openshift"
 	"github.com/open-telemetry/opentelemetry-operator/internal/autodetect/prometheus"
 	"github.com/open-telemetry/opentelemetry-operator/internal/config"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/manifestutils"
 	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
+	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
+	"github.com/open-telemetry/opentelemetry-operator/pkg/featuregate"
 )
 
 func TestDesiredConfigMap(t *testing.T) {
@@ -286,4 +292,139 @@ service:
 		expectedLables["app.kubernetes.io/version"] = "0.47.0"
 		assert.NoError(t, err)
 	})
+}
+
+// setTelemetryPolicyGate sets the operator.telemetrypolicy feature gate for the test and
+// restores its previous value afterwards.
+func setTelemetryPolicyGate(t *testing.T, enabled bool) {
+	t.Helper()
+	previous := featuregate.EnableTelemetryPolicy.IsEnabled()
+	require.NoError(t, colfg.GlobalRegistry().Set(featuregate.EnableTelemetryPolicy.ID(), enabled))
+	t.Cleanup(func() {
+		assert.NoError(t, colfg.GlobalRegistry().Set(featuregate.EnableTelemetryPolicy.ID(), previous))
+	})
+}
+
+// logsPipelineParams returns deploymentParams with a collector config that has a logs pipeline.
+func logsPipelineParams(t *testing.T) manifests.Params {
+	t.Helper()
+	params := deploymentParams()
+	cfg := v1beta1.Config{}
+	require.NoError(t, go_yaml.Unmarshal([]byte(`receivers:
+  otlp:
+    protocols:
+      grpc: {}
+processors:
+  batch: {}
+exporters:
+  debug: {}
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+`), &cfg))
+	params.OtelCol.Spec.Config = cfg
+	return params
+}
+
+// dropLogsPolicyFor returns a policy that names the collector of logsPipelineParams and drops
+// the log records whose body matches regex.
+func dropLogsPolicyFor(name, regex string) v1alpha1.TelemetryPolicy {
+	return v1alpha1.TelemetryPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: v1alpha1.TelemetryPolicySpec{
+			TargetRefs: []v1alpha1.TelemetryTargetRef{{Name: "test"}},
+			Policy: v1alpha1.PolicySpec{
+				ID:   name,
+				Name: name,
+				Log: &v1alpha1.LogTarget{
+					Match: []v1alpha1.Matcher{{LogField: "body", Regex: &regex}},
+					Keep:  "none",
+				},
+			},
+		},
+	}
+}
+
+func TestConfigMap_WithTelemetryPolicy(t *testing.T) {
+	setTelemetryPolicyGate(t, true)
+	noPolicy, err := ConfigMap(logsPipelineParams(t))
+	require.NoError(t, err)
+	require.NotContains(t, noPolicy.Annotations, telemetrypolicy.AnnotationAppliedPolicies)
+
+	t.Run("a valid policy adds its processor", func(t *testing.T) {
+		params := logsPipelineParams(t)
+		params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{dropLogsPolicyFor("drop-debug", "^DEBUG")}
+		specHash, err := manifestutils.GetConfigMapSHA(params.OtelCol.Spec.Config)
+		require.NoError(t, err)
+
+		actual, err := ConfigMap(params)
+
+		require.NoError(t, err)
+		processorID := "filter/policy-" + telemetrypolicy.ProcessorSuffix("drop-debug")
+		assert.Contains(t, actual.Data["collector.yaml"], processorID)
+		rendered := v1beta1.Config{}
+		require.NoError(t, go_yaml.Unmarshal([]byte(actual.Data["collector.yaml"]), &rendered))
+		assert.Equal(t, []string{processorID, "batch"}, rendered.Service.Pipelines["logs"].Processors)
+		assert.Contains(t, rendered.Processors.Object, processorID)
+		assert.NotEqual(t, noPolicy.Name, actual.Name)
+		assert.Equal(t, "drop-debug", actual.Annotations[telemetrypolicy.AnnotationAppliedPolicies])
+
+		afterHash, err := manifestutils.GetConfigMapSHA(params.OtelCol.Spec.Config)
+		require.NoError(t, err)
+		assert.Equal(t, specHash, afterHash, "ConfigMap must not modify the collector")
+	})
+
+	t.Run("the annotation lists applied policies in apply order", func(t *testing.T) {
+		params := logsPipelineParams(t)
+		params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{
+			dropLogsPolicyFor("b-second", "^TRACE"),
+			dropLogsPolicyFor("c-invalid", "("),
+			dropLogsPolicyFor("a-first", "^DEBUG"),
+		}
+
+		actual, err := ConfigMap(params)
+
+		require.NoError(t, err)
+		assert.Equal(t, "a-first,b-second", actual.Annotations[telemetrypolicy.AnnotationAppliedPolicies])
+	})
+
+	t.Run("only an invalid policy changes nothing", func(t *testing.T) {
+		params := logsPipelineParams(t)
+		params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{dropLogsPolicyFor("bad-regex", "(")}
+
+		actual, err := ConfigMap(params)
+
+		require.NoError(t, err)
+		assert.Equal(t, noPolicy.Name, actual.Name)
+		assert.Equal(t, noPolicy.Data, actual.Data)
+		assert.Equal(t, noPolicy, actual)
+	})
+
+	t.Run("a policy for another collector changes nothing", func(t *testing.T) {
+		params := logsPipelineParams(t)
+		policy := dropLogsPolicyFor("drop-debug", "^DEBUG")
+		policy.Spec.TargetRefs = []v1alpha1.TelemetryTargetRef{{Name: "other"}}
+		params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{policy}
+
+		actual, err := ConfigMap(params)
+
+		require.NoError(t, err)
+		assert.Equal(t, noPolicy, actual)
+	})
+}
+
+func TestConfigMap_TelemetryPolicyGateDisabled(t *testing.T) {
+	setTelemetryPolicyGate(t, false)
+	noPolicy, err := ConfigMap(logsPipelineParams(t))
+	require.NoError(t, err)
+	params := logsPipelineParams(t)
+	params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{dropLogsPolicyFor("drop-debug", "^DEBUG")}
+
+	actual, err := ConfigMap(params)
+
+	require.NoError(t, err)
+	assert.Equal(t, noPolicy, actual)
 }

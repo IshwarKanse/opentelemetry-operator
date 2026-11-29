@@ -28,6 +28,11 @@ func DaemonSet(params manifests.Params) (*appsv1.DaemonSet, error) {
 		return nil, err
 	}
 
+	volumes, err := Volumes(params)
+	if err != nil {
+		return nil, err
+	}
+
 	return &appsv1.DaemonSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        naming.Collector(params.OtelCol.Name),
@@ -48,7 +53,7 @@ func DaemonSet(params manifests.Params) (*appsv1.DaemonSet, error) {
 					ServiceAccountName:            ServiceAccountName(params.OtelCol),
 					InitContainers:                params.OtelCol.Spec.InitContainers,
 					Containers:                    append([]corev1.Container{Container(params.Config, params.Log, params.OtelCol, true, params.TargetAllocator)}, params.OtelCol.Spec.AdditionalContainers...),
-					Volumes:                       Volumes(params.Config, params.OtelCol, params.TargetAllocator),
+					Volumes:                       volumes,
 					Tolerations:                   params.OtelCol.Spec.Tolerations,
 					NodeSelector:                  params.OtelCol.Spec.NodeSelector,
 					HostNetwork:                   params.OtelCol.Spec.HostNetwork,

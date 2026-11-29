@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
 	"github.com/open-telemetry/opentelemetry-operator/internal/autodetect/certmanager"
 	"github.com/open-telemetry/opentelemetry-operator/internal/config"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 	. "github.com/open-telemetry/opentelemetry-operator/internal/manifests/collector"
 	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
 )
@@ -22,7 +24,8 @@ func TestVolumeNewDefault(t *testing.T) {
 	otelcol := v1beta1.OpenTelemetryCollector{}
 	cfg := config.New()
 
-	volumes := Volumes(cfg, otelcol, nil)
+	volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol})
+	require.NoError(t, err)
 
 	assert.Len(t, volumes, 1)
 	assert.Equal(t, naming.ConfigMapVolume(), volumes[0].Name)
@@ -40,7 +43,8 @@ func TestVolumeAllowsMoreToBeAdded(t *testing.T) {
 	}
 	cfg := config.New()
 
-	volumes := Volumes(cfg, otelcol, nil)
+	volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol})
+	require.NoError(t, err)
 
 	assert.Len(t, volumes, 2)
 	assert.Equal(t, "my-volume", volumes[1].Name)
@@ -60,7 +64,8 @@ func TestVolumeWithMoreConfigMaps(t *testing.T) {
 	}
 	cfg := config.New()
 
-	volumes := Volumes(cfg, otelcol, nil)
+	volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol})
+	require.NoError(t, err)
 
 	assert.Len(t, volumes, 3)
 	assert.Equal(t, "configmap-configmap-test", volumes[1].Name)
@@ -81,7 +86,8 @@ func TestVolumeWithTargetAllocatorMTLS(t *testing.T) {
 		ta := &v1alpha1.TargetAllocator{}
 		ta.Spec.Mtls = &v1beta1.TargetAllocatorMTLS{Enabled: true}
 
-		volumes := Volumes(cfg, otelcol, ta)
+		volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol, TargetAllocator: ta})
+		require.NoError(t, err)
 
 		expectedVolume := corev1.Volume{
 			Name: naming.TAClientCertificate(otelcol.Name),
@@ -103,7 +109,8 @@ func TestVolumeWithTargetAllocatorMTLS(t *testing.T) {
 		ta := &v1alpha1.TargetAllocator{}
 		ta.Spec.Mtls = &v1beta1.TargetAllocatorMTLS{Enabled: true}
 
-		volumes := Volumes(cfg, otelcol, ta)
+		volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol, TargetAllocator: ta})
+		require.NoError(t, err)
 		assert.NotContains(t, volumes, corev1.Volume{Name: naming.TAClientCertificate(otelcol.Name)})
 	})
 
@@ -113,7 +120,8 @@ func TestVolumeWithTargetAllocatorMTLS(t *testing.T) {
 			CertManagerAvailability: certmanager.Available,
 		}
 
-		volumes := Volumes(cfg, otelcol, nil)
+		volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol})
+		require.NoError(t, err)
 		assert.NotContains(t, volumes, corev1.Volume{Name: naming.TAClientCertificate(otelcol.Name)})
 	})
 
@@ -123,7 +131,8 @@ func TestVolumeWithTargetAllocatorMTLS(t *testing.T) {
 			CertManagerAvailability: certmanager.Available,
 		}
 
-		volumes := Volumes(cfg, otelcol, nil)
+		volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol})
+		require.NoError(t, err)
 		unexpectedVolume := corev1.Volume{
 			Name: naming.TAClientCertificate(otelcol.Name),
 			VolumeSource: corev1.VolumeSource{
@@ -162,7 +171,8 @@ func TestVolumeWithTargetAllocatorMTLS(t *testing.T) {
 			},
 		}
 
-		volumes := Volumes(cfg, otelcol, ta)
+		volumes, err := Volumes(manifests.Params{Config: cfg, OtelCol: otelcol, TargetAllocator: ta})
+		require.NoError(t, err)
 
 		var found bool
 		for _, v := range volumes {

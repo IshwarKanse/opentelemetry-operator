@@ -6,6 +6,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -48,6 +49,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-operator/internal/version"
 	"github.com/open-telemetry/opentelemetry-operator/pkg/collector/upgrade"
 	"github.com/open-telemetry/opentelemetry-operator/pkg/constants"
+	"github.com/open-telemetry/opentelemetry-operator/pkg/featuregate"
 )
 
 const collectorOwnerKind = "OpenTelemetryCollector"
@@ -172,6 +174,16 @@ func (r *OpenTelemetryCollectorReconciler) GetParams(ctx context.Context, instan
 		return p, err
 	}
 	p.TargetAllocator = targetAllocator
+
+	if featuregate.EnableTelemetryPolicy.IsEnabled() {
+		// A failed list fails the reconcile, so that it is retried: building the collector
+		// without its policies would silently change its configuration.
+		policies := &v1alpha1.TelemetryPolicyList{}
+		if err := r.List(ctx, policies, client.InNamespace(instance.Namespace)); err != nil {
+			return p, fmt.Errorf("failed to list telemetry policies: %w", err)
+		}
+		p.TelemetryPolicies = policies.Items
+	}
 	return p, nil
 }
 
@@ -273,6 +285,7 @@ func NewReconciler(p Params) *OpenTelemetryCollectorReconciler {
 // +kubebuilder:rbac:groups=opentelemetry.io,resources=opentelemetrycollectors/finalizers,verbs=get;update;patch
 // +kubebuilder:rbac:groups=opentelemetry.io,resources=targetallocators,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=opentelemetry.io,resources=targetallocators/finalizers,verbs=update
+// +kubebuilder:rbac:groups=opentelemetry.io,resources=telemetrypolicies,verbs=get;list;watch
 // +kubebuilder:rbac:urls=/version,verbs=get
 
 // Reconcile the current state of an OpenTelemetry collector resource with the desired state.

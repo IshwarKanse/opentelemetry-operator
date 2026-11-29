@@ -28,4 +28,7 @@ type Params struct {
 	Config               config.Config
 	Reviewer             rbac.SAReviewer
 	ErrorAsWarning       bool
+	// TelemetryPolicies holds the TelemetryPolicy objects in the collector's namespace. It is
+	// only filled when the operator.telemetrypolicy feature gate is enabled.
+	TelemetryPolicies []v1alpha1.TelemetryPolicy
 }
