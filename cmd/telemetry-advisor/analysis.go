@@ -230,11 +230,12 @@ func (a *analyzer) analyzeCollector(ctx context.Context, adv v1alpha1.TelemetryA
 	}
 	scale := publish.Scale{
 		SamplePercent: adv.Spec.Sampling.EffectivePercent(),
-		// The estimates scale by what the sample covers, which the store's caps may shorten;
-		// whether the pass may make recommendations stale depends on how long the advisor has
-		// been receiving from the collector.
-		Window:    coveredWindow(now.Sub(sample.Since), adv.Spec.Sampling.EffectiveWindow()),
-		Receiving: max(now.Sub(receivingSince), 0),
+		// The estimates of each signal scale by what its sample covers, which the store's caps
+		// may shorten; whether the pass may make recommendations stale depends on how long the
+		// advisor has been receiving from the collector.
+		LogsWindow:  coveredWindow(now.Sub(sample.LogsSince), adv.Spec.Sampling.EffectiveWindow()),
+		SpansWindow: coveredWindow(now.Sub(sample.SpansSince), adv.Spec.Sampling.EffectiveWindow()),
+		Receiving:   max(now.Sub(receivingSince), 0),
 	}
 	var findings []analyze.Finding
 	for _, signal := range telemetrypolicy.AdvisorSignals(adv) {
@@ -261,7 +262,8 @@ func (a *analyzer) analyzeCollector(ctx context.Context, adv v1alpha1.TelemetryA
 	log.Info("analyzed the sampled telemetry",
 		"logRecords", scale.LogRecords,
 		"spans", scale.Spans,
-		"covered", scale.Window.String(),
+		"coveredLogs", scale.LogsWindow.String(),
+		"coveredSpans", scale.SpansWindow.String(),
 		"receiving", scale.Receiving.String(),
 		"findings", stats.findings,
 		"accepted", stats.accepted,

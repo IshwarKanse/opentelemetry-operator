@@ -27,7 +27,7 @@ func TestSync_CapPressureDoesNotHoldStaleness(t *testing.T) {
 	// receiving for hours: the pass can tell that a finding is gone (R61).
 	adv := *advisor(testCollector)
 	p, rec := staleTarget(t, adv)
-	pressed := Scale{SamplePercent: 1, Window: time.Minute, Receiving: 6 * time.Hour}
+	pressed := Scale{SamplePercent: 1, LogsWindow: time.Minute, SpansWindow: time.Minute, Receiving: 6 * time.Hour}
 
 	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, pressed))
 	assert.Equal(t, v1alpha1.RecommendationStateStale, rec().Status.State)
@@ -40,7 +40,7 @@ func TestSync_UnknownReceivingHoldsStaleness(t *testing.T) {
 	p, rec := staleTarget(t, adv)
 	before := rec()
 
-	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 6 * time.Hour}))
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, LogsWindow: 6 * time.Hour, SpansWindow: 6 * time.Hour}))
 
 	assert.Equal(t, before.ResourceVersion, rec().ResourceVersion, "a zero Receiving fails closed")
 }

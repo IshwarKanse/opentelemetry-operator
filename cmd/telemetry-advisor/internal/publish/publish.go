@@ -86,10 +86,12 @@ type Item struct {
 type Scale struct {
 	// SamplePercent is the percent of the telemetry that the collectors' tap samples.
 	SamplePercent int32
-	// Window is the time that the sample covers: at most the advisor's window, less until the
-	// advisor has received for that long, or when the store's caps evicted older records. The
-	// estimates scale by it.
-	Window time.Duration
+	// LogsWindow and SpansWindow are the times that the log and span samples cover: at most the
+	// advisor's window, less until the advisor has received for that long, or when the store's
+	// caps evicted older records of the signal. The estimates of a finding scale by the window of
+	// its signal, which its evidence shows.
+	LogsWindow  time.Duration
+	SpansWindow time.Duration
 	// Receiving is how long the advisor has been receiving from the collector, which no cap
 	// shortens. Below MinStaleCoverage (or the window), the pass makes nothing stale; zero, as
 	// when it is unknown, makes nothing stale either.
@@ -105,9 +107,13 @@ func (s Scale) percent() int32 {
 	return v1alpha1.AdvisorSampling{Percent: s.SamplePercent}.EffectivePercent()
 }
 
-// window returns Window, or the advisor's default when it is zero or negative.
-func (s Scale) window() time.Duration {
-	return v1alpha1.AdvisorSampling{Window: metav1.Duration{Duration: s.Window}}.EffectiveWindow()
+// window returns the window of signal, or the advisor's default when it is zero or negative.
+func (s Scale) window(signal string) time.Duration {
+	window := s.LogsWindow
+	if signal == analyze.SignalTraces {
+		window = s.SpansWindow
+	}
+	return v1alpha1.AdvisorSampling{Window: metav1.Duration{Duration: window}}.EffectiveWindow()
 }
 
 // records returns the number of records of signal that the pass analyzed.
@@ -435,7 +441,7 @@ func desiredSpec(adv v1alpha1.TelemetryAdvisor, collector string, item Item, sca
 
 // evidence returns what the pass measured for f, scaled to a month of all the telemetry.
 func evidence(adv v1alpha1.TelemetryAdvisor, f analyze.Finding, scale Scale) v1alpha1.RecEvidence {
-	percent, window := scale.percent(), scale.window()
+	percent, window := scale.percent(), scale.window(f.Signal)
 	ev := v1alpha1.RecEvidence{
 		SharePercent:           int32(min(max(f.SharePercent, 0), 100)),
 		EstimatedBytesPerMonth: estimate(f.Bytes, percent, window),

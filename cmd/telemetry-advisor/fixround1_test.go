@@ -81,7 +81,7 @@ func TestPass_SustainedCapPressureStillStales(t *testing.T) {
 	}
 	load(10)
 	sample := store.Snapshot(testCollector)
-	require.Equal(t, clk.now().Add(-time.Minute), sample.Since, "the cap moved the start of the sample")
+	require.Equal(t, clk.now().Add(-time.Minute), sample.LogsSince, "the cap moved the start of the log sample")
 
 	a.pass(context.Background())
 

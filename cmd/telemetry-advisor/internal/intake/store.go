@@ -50,12 +50,15 @@ const (
 type Sample struct {
 	Logs   plog.Logs
 	Traces ptrace.Traces
-	// Since is when the sample starts, to compute rates from: the sample holds the log records
-	// and spans received from the collector from Since until the snapshot was taken (of a batch
-	// that a cap cut, what is left). It is the latest of the start of the window, the first time
-	// the store received from the collector, and the arrival of the newest batch that a cap
+	// LogsSince is when the log sample starts, to compute rates from: Logs holds the log records
+	// received from the collector from LogsSince until the snapshot was taken (of a batch that a
+	// cap cut, what is left). It is the latest of the start of the window, the first time the
+	// store received from the collector, and the arrival of the newest log batch that a cap
 	// evicted, wholly or in part.
-	Since time.Time
+	LogsSince time.Time
+	// SpansSince is when the span sample starts, as LogsSince for the spans. The caps of one
+	// signal never move the start of the other's sample.
+	SpansSince time.Time
 	// FirstReceived is when the store first received from the collector, which no cap moves: how
 	// long the advisor has been receiving from it. For a collector the store holds nothing of, it
 	// is when the snapshot was taken.
@@ -83,14 +86,16 @@ type Store struct {
 type collectorData struct {
 	// first is when the store first received from the collector.
 	first time.Time
-	// capped is when the newest batch that a cap evicted, wholly or in part, arrived.
-	capped     time.Time
-	logs       []logBatch
-	logRecords int
-	logBytes   int64
-	traces     []traceBatch
-	spans      int
-	spanBytes  int64
+	// logsCapped and spansCapped are when the newest batch of each signal that a cap evicted,
+	// wholly or in part, arrived.
+	logsCapped  time.Time
+	spansCapped time.Time
+	logs        []logBatch
+	logRecords  int
+	logBytes    int64
+	traces      []traceBatch
+	spans       int
+	spanBytes   int64
 }
 
 // A batch is what one export brought, with its OTLP size: the size of the batch as one
@@ -211,7 +216,7 @@ func (s *Store) AddLogs(collector string, l plog.Logs) {
 		oldest := &c.logs[0]
 		excess := c.logRecords - s.maxLogRecords
 		if oldest.records > excess {
-			c.capAt(oldest.at)
+			capAt(&c.logsCapped, oldest.at)
 			dropFirstLogRecords(oldest.logs, excess)
 			oldest.records -= excess
 			c.logRecords -= excess
@@ -257,7 +262,7 @@ func (s *Store) AddTraces(collector string, t ptrace.Traces) {
 		oldest := &c.traces[0]
 		excess := c.spans - s.maxSpans
 		if oldest.spans > excess {
-			c.capAt(oldest.at)
+			capAt(&c.spansCapped, oldest.at)
 			dropFirstSpans(oldest.traces, excess)
 			oldest.spans -= excess
 			c.spans -= excess
@@ -278,7 +283,7 @@ func (s *Store) AddTraces(collector string, t ptrace.Traces) {
 // evictOldestLogs evicts the oldest log batch of c for a cap.
 func (s *Store) evictOldestLogs(c *collectorData) {
 	oldest := c.logs[0]
-	c.capAt(oldest.at)
+	capAt(&c.logsCapped, oldest.at)
 	c.logRecords -= oldest.records
 	c.logBytes -= oldest.bytes
 	s.bytes -= oldest.bytes
@@ -288,7 +293,7 @@ func (s *Store) evictOldestLogs(c *collectorData) {
 // evictOldestTraces evicts the oldest trace batch of c for a cap.
 func (s *Store) evictOldestTraces(c *collectorData) {
 	oldest := c.traces[0]
-	c.capAt(oldest.at)
+	capAt(&c.spansCapped, oldest.at)
 	c.spans -= oldest.spans
 	c.spanBytes -= oldest.bytes
 	s.bytes -= oldest.bytes
@@ -327,10 +332,10 @@ func (s *Store) enforceStoreBytes(now time.Time) {
 	}
 }
 
-// capAt records that a cap evicted, wholly or in part, a batch that arrived at t.
-func (c *collectorData) capAt(t time.Time) {
-	if t.After(c.capped) {
-		c.capped = t
+// capAt records in capped that a cap evicted, wholly or in part, a batch that arrived at t.
+func capAt(capped *time.Time, t time.Time) {
+	if t.After(*capped) {
+		*capped = t
 	}
 }
 
@@ -343,25 +348,25 @@ func tracesBytes(t ptrace.Traces) int64 {
 	return int64((&ptrace.ProtoMarshaler{}).TracesSize(t))
 }
 
-// Snapshot returns a copy of what the store holds for collector from the start of the sample
-// (see Sample.Since); records older than the window are gone. For a collector the store holds
-// nothing of, the sample is empty and starts now.
+// Snapshot returns a copy of what the store holds for collector from the start of each signal's
+// sample (see Sample.LogsSince and SpansSince); records older than the window are gone. For a
+// collector the store holds nothing of, the sample is empty and starts now. It copies only that
+// collector.
 func (s *Store) Snapshot(collector string) Sample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	sample := Sample{Logs: plog.NewLogs(), Traces: ptrace.NewTraces(), Since: now, FirstReceived: now}
+	sample := Sample{Logs: plog.NewLogs(), Traces: ptrace.NewTraces(), LogsSince: now, SpansSince: now, FirstReceived: now}
 	c, ok := s.collectors[collector]
 	if !ok {
 		return sample
 	}
 	s.expire(c, now)
-	sample.Since = s.since(c, now)
+	sample.LogsSince = s.since(c, c.logsCapped, now)
+	sample.SpansSince = s.since(c, c.spansCapped, now)
 	sample.FirstReceived = c.first
-	// Both signals start at Since, though the store may hold older records of the signal that
-	// a cap did not evict.
 	for _, batch := range c.logs {
-		if batch.at.Before(sample.Since) {
+		if batch.at.Before(sample.LogsSince) {
 			continue
 		}
 		for _, rl := range batch.logs.ResourceLogs().All() {
@@ -369,7 +374,7 @@ func (s *Store) Snapshot(collector string) Sample {
 		}
 	}
 	for _, batch := range c.traces {
-		if batch.at.Before(sample.Since) {
+		if batch.at.Before(sample.SpansSince) {
 			continue
 		}
 		for _, rs := range batch.traces.ResourceSpans().All() {
@@ -432,10 +437,11 @@ func (s *Store) expire(c *collectorData, now time.Time) {
 	c.traces = dropFront(c.traces, expired)
 }
 
-// since returns when the sample of c starts.
-func (s *Store) since(c *collectorData, now time.Time) time.Time {
+// since returns when the sample of a signal of c starts, given when the newest batch of that
+// signal that a cap evicted arrived.
+func (s *Store) since(c *collectorData, capped, now time.Time) time.Time {
 	since := now.Add(-s.window)
-	for _, t := range []time.Time{c.first, c.capped} {
+	for _, t := range []time.Time{c.first, capped} {
 		if t.After(since) {
 			since = t
 		}

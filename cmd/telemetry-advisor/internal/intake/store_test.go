@@ -203,17 +203,19 @@ func TestStore_Since(t *testing.T) {
 	empty := s.Snapshot("gw")
 	assert.Equal(t, 0, empty.Logs.LogRecordCount())
 	assert.Equal(t, 0, empty.Traces.SpanCount())
-	assert.Equal(t, start, empty.Since)
+	assert.Equal(t, start, empty.LogsSince)
+	assert.Equal(t, start, empty.SpansSince)
 
 	// Since the collector was first seen, until the window is full.
 	s.AddLogs("gw", logsWithBodies("a"))
 	clk.advance(time.Hour)
-	assert.Equal(t, start, s.Snapshot("gw").Since)
+	assert.Equal(t, start, s.Snapshot("gw").LogsSince)
 
 	// Then the window.
 	clk.advance(5 * time.Hour)
 	s.AddLogs("gw", logsWithBodies("b"))
-	assert.Equal(t, clk.now().Add(-3*time.Hour), s.Snapshot("gw").Since)
+	assert.Equal(t, clk.now().Add(-3*time.Hour), s.Snapshot("gw").LogsSince)
+	assert.Equal(t, clk.now().Add(-3*time.Hour), s.Snapshot("gw").SpansSince)
 }
 
 func TestStore_SinceAfterCapEviction(t *testing.T) {
@@ -236,12 +238,13 @@ func TestStore_SinceAfterCapEviction(t *testing.T) {
 
 	sample := s.Snapshot("gw")
 
-	// The cap evicted a0 and a1: the sample starts when the newest evicted batch arrived, and
-	// holds what arrived from then on for both signals, so t0 is left out although the store
-	// still holds it.
-	assert.Equal(t, a1At, sample.Since)
+	// The cap evicted a0 and a1: the log sample starts when the newest evicted batch arrived.
+	// The span sample is not shortened by the log cap: it starts when the store first received
+	// from the collector, and holds t0 (R72).
+	assert.Equal(t, a1At, sample.LogsSince)
 	assert.Equal(t, []string{"a2", "a3"}, bodies(sample.Logs))
-	assert.Equal(t, []string{"t1", "t3"}, spanNames(sample.Traces))
+	assert.Equal(t, a1At.Add(-time.Minute), sample.SpansSince)
+	assert.Equal(t, []string{"t0", "t1", "t3"}, spanNames(sample.Traces))
 }
 
 func TestStore_Collectors(t *testing.T) {
@@ -301,7 +304,7 @@ func TestStore_SetWindow(t *testing.T) {
 	s.SetWindow(time.Hour)
 	sample := s.Snapshot("gw")
 	assert.Equal(t, []string{"new"}, bodies(sample.Logs))
-	assert.Equal(t, clk.now().Add(-time.Hour), sample.Since)
+	assert.Equal(t, clk.now().Add(-time.Hour), sample.LogsSince)
 
 	// Zero or negative is the default window.
 	for _, window := range []time.Duration{0, -time.Minute} {
@@ -321,7 +324,8 @@ func TestStore_FirstReceivedStaysUnderCapPressure(t *testing.T) {
 
 	sample := s.Snapshot("gw")
 
-	assert.Equal(t, start.Add(8*time.Minute), sample.Since, "the cap moves the start of the sample")
+	assert.Equal(t, start.Add(8*time.Minute), sample.LogsSince, "the cap moves the start of the log sample")
+	assert.Equal(t, start, sample.SpansSince, "not of the span sample")
 	assert.Equal(t, start, sample.FirstReceived, "but not when the store first received")
 	assert.Equal(t, clk.now(), s.Snapshot("unknown").FirstReceived, "a collector the store never received from starts now")
 }
@@ -392,7 +396,8 @@ func TestStore_LogByteCap(t *testing.T) {
 	// The oldest batches went first, and the sample starts at the newest evicted one.
 	require.Len(t, bodies(sample.Logs), 3)
 	assert.True(t, strings.HasPrefix(bodies(sample.Logs)[0], "b2 "))
-	assert.Equal(t, arrivals[1], sample.Since)
+	assert.Equal(t, arrivals[1], sample.LogsSince)
+	assert.Equal(t, start, sample.SpansSince)
 	assert.Equal(t, start, sample.FirstReceived)
 	checkBytes(t, s)
 }
@@ -413,7 +418,8 @@ func TestStore_SpanByteCap(t *testing.T) {
 	names := spanNames(sample.Traces)
 	require.Len(t, names, 2)
 	assert.True(t, strings.HasPrefix(names[0], "b2 "))
-	assert.Equal(t, start.Add(time.Minute), sample.Since)
+	assert.Equal(t, start.Add(time.Minute), sample.SpansSince)
+	assert.Equal(t, start, sample.LogsSince)
 	assert.Equal(t, start, sample.FirstReceived)
 	checkBytes(t, s)
 }
@@ -452,10 +458,10 @@ func TestStore_StoreByteCapEvictsFromTheLargestCollector(t *testing.T) {
 	big, small := s.Snapshot("big"), s.Snapshot("small")
 	require.Len(t, bodies(big.Logs), 3)
 	assert.True(t, strings.HasPrefix(bodies(big.Logs)[0], "b1 "))
-	assert.Equal(t, start, big.Since)
+	assert.Equal(t, start, big.LogsSince)
 	assert.Equal(t, start, big.FirstReceived)
 	assert.Len(t, bodies(small.Logs), 2)
-	assert.Equal(t, smallStart, small.Since)
+	assert.Equal(t, smallStart, small.LogsSince)
 	checkBytes(t, s)
 
 	// Spans count too, and the oldest batch of either signal goes first.

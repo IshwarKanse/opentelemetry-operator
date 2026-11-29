@@ -107,7 +107,7 @@ func TestSync_RecommendationsPassTheCRDValidation(t *testing.T) {
 	trace := Item{Finding: traceFinding, Policy: candidate.Policy(traceFinding, testCollector, testNamespace, testRules(t)), Replay: accepted()}
 
 	adv := *advisor(testCollector)
-	scale := Scale{SamplePercent: 1, Window: 6 * time.Hour, Receiving: 6 * time.Hour, LogRecords: 1000, Spans: 400}
+	scale := Scale{SamplePercent: 1, LogsWindow: 6 * time.Hour, SpansWindow: 6 * time.Hour, Receiving: 6 * time.Hour, LogRecords: 1000, Spans: 400}
 	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{described, ruleBased, trace}, scale))
 	// A second pass without the first two makes them Stale.
 	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{trace}, scale))

@@ -42,7 +42,7 @@ const (
 	testCollector = "gw"
 )
 
-var sixHours = Scale{SamplePercent: 1, Window: 6 * time.Hour, Receiving: 6 * time.Hour, LogRecords: 1000, Spans: 50}
+var sixHours = Scale{SamplePercent: 1, LogsWindow: 6 * time.Hour, SpansWindow: 6 * time.Hour, Receiving: 6 * time.Hour, LogRecords: 1000, Spans: 50}
 
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -247,7 +247,7 @@ func TestSync_HonoursIgnore(t *testing.T) {
 func TestSync_ScalesEstimate(t *testing.T) {
 	c := newTestClient(t, advisor(testCollector))
 
-	require.NoError(t, Sync(context.Background(), c, *advisor(testCollector), testCollector, []Item{item(t, fingerprint(1), 1<<20, 10)}, Scale{SamplePercent: 1, Window: 6 * time.Hour}))
+	require.NoError(t, Sync(context.Background(), c, *advisor(testCollector), testCollector, []Item{item(t, fingerprint(1), 1<<20, 10)}, Scale{SamplePercent: 1, LogsWindow: 6 * time.Hour, SpansWindow: 6 * time.Hour}))
 
 	assert.Equal(t, int64(1048576*100*120), getRec(t, c, fingerprint(1)).Spec.Evidence.EstimatedBytesPerMonth)
 }
