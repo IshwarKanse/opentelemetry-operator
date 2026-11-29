@@ -72,7 +72,7 @@ func compareBools(a, b bool) int {
 
 // logGroup is the analyzed, unprotected records of one group.
 //
-// Before Drain sees a body, the tokens that vary from record to record (maskTokens) are taken
+// Before Drain sees a body, the tokens that vary from record to record (classify) are taken
 // out of it: Drain clusters the remaining, literal tokens, one Drain per layout of masked
 // positions, and the template gets a wildcard back at each masked position. A masked token left
 // in Drain's input would either count against the similarity (as "<*>") or for it (as a literal
@@ -90,7 +90,10 @@ type logGroup struct {
 	drains   map[string]*drain.Drain
 	records  int
 	clusters map[*drain.LogCluster]*logCluster
-	order    []*logCluster
+	// keyedLines are the clusters of the records that have no token for Drain but a key=value
+	// token, by layout: the records of one layout are alike, so they need no Drain.
+	keyedLines map[string]*logCluster
+	order      []*logCluster
 }
 
 // logCluster is what a Drain cluster of a group holds.
@@ -187,9 +190,10 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 				g, ok := groups[key]
 				if !ok {
 					g = &logGroup{
-						groupKey: key,
-						drains:   map[string]*drain.Drain{},
-						clusters: map[*drain.LogCluster]*logCluster{},
+						groupKey:   key,
+						drains:     map[string]*drain.Drain{},
+						clusters:   map[*drain.LogCluster]*logCluster{},
+						keyedLines: map[string]*logCluster{},
 					}
 					groups[key] = g
 				}
@@ -212,9 +216,10 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 	return findings
 }
 
-// add clusters a record of the group. A record with no token for Drain, only masked and fixed
-// ones, counts in the group but in no cluster: its template would describe nothing but a few
-// numbers and keys.
+// add clusters a record of the group. A record with no token for Drain clusters by its layout
+// alone when it has a key=value token, such as "{status=200, id=<*>}"; with neither, only masked
+// tokens and bare small integers, it counts in the group but in no cluster: its template would
+// describe nothing but a few numbers.
 func (g *logGroup) add(body, severityText string, size int64) {
 	g.records++
 	tokens := splitTokens(body)
@@ -222,6 +227,7 @@ func (g *logGroup) add(body, severityText string, size int64) {
 	classes := make([]valueClass, len(tokens))
 	var skeleton []string
 	var layout strings.Builder
+	keyed := false
 	for i, token := range tokens {
 		shape[i], classes[i] = classify(token)
 		switch shape[i].kind {
@@ -229,33 +235,39 @@ func (g *logGroup) add(body, severityText string, size int64) {
 			layout.WriteByte('m')
 		case keyMaskedSlot:
 			layout.WriteString("\x01" + shape[i].value + "\x01")
+			keyed = true
 		case fixedSlot:
 			layout.WriteString("\x00" + token + "\x00")
+			keyed = keyed || !isSmallInteger(token)
 		case drainSlot:
 			layout.WriteByte('d')
 			skeleton = append(skeleton, token)
 		}
 	}
-	if len(skeleton) == 0 {
+	var c *logCluster
+	switch {
+	case len(skeleton) > 0:
+		d, ok := g.drains[layout.String()]
+		if !ok {
+			d = drain.New(drainConfig())
+			g.drains[layout.String()] = d
+		}
+		cluster := d.Train(strings.Join(skeleton, " "))
+		if c = g.clusters[cluster]; c == nil {
+			c = newLogCluster(cluster, shape, tokens, classes)
+			g.clusters[cluster] = c
+			g.order = append(g.order, c)
+		}
+	case keyed:
+		if c = g.keyedLines[layout.String()]; c == nil {
+			c = newLogCluster(nil, shape, tokens, classes)
+			g.keyedLines[layout.String()] = c
+			g.order = append(g.order, c)
+		}
+	default:
 		return
 	}
-	d, ok := g.drains[layout.String()]
-	if !ok {
-		d = drain.New(drainConfig())
-		g.drains[layout.String()] = d
-	}
-	cluster := d.Train(strings.Join(skeleton, " "))
-	c, ok := g.clusters[cluster]
-	if !ok {
-		c = &logCluster{cluster: cluster, shape: shape, constants: make([]string, len(tokens)), severityTexts: map[string]string{}}
-		for i, class := range classes {
-			if class.restorable() {
-				c.constants[i] = tokens[i]
-			}
-		}
-		g.clusters[cluster] = c
-		g.order = append(g.order, c)
-	} else {
+	if c.records > 0 {
 		for i, constant := range c.constants {
 			if constant != "" && tokens[i] != constant {
 				c.constants[i] = ""
@@ -278,13 +290,28 @@ func (g *logGroup) add(body, severityText string, size int64) {
 	}
 }
 
+// newLogCluster returns an empty cluster of Drain's cluster (nil for a cluster of a layout alone)
+// whose first record has the tokens, of the shape and classes.
+func newLogCluster(cluster *drain.LogCluster, shape []slot, tokens []string, classes []valueClass) *logCluster {
+	c := &logCluster{cluster: cluster, shape: shape, constants: make([]string, len(tokens)), severityTexts: map[string]string{}}
+	for i, class := range classes {
+		if class.restorable() {
+			c.constants[i] = tokens[i]
+		}
+	}
+	return c
+}
+
 // template returns the parts of the template of the cluster's records: Drain's template of their
 // tokens, with a wildcard at each masked position (after its key for a key=value token) unless
 // the value is a restorable constant, which stays (R74), and the value of each fixed slot. It
 // returns false when Drain's template does not have one token per position of Drain's, as when
 // Drain trimmed a token of blanks away.
 func (c *logCluster) template() ([]templatePart, bool) {
-	literals := strings.Split(clusterTemplate(c.cluster), " ")
+	var literals []string
+	if c.cluster != nil {
+		literals = strings.Split(clusterTemplate(c.cluster), " ")
+	}
 	parts := make([]templatePart, len(c.shape))
 	next := 0
 	for i, slot := range c.shape {
@@ -439,6 +466,9 @@ func severityAllowlist(texts map[string]string) string {
 // clusterTemplate returns the template of a Drain cluster. The library keeps it unexported; its
 // String method formats a cluster as "id={<id>} : size={<size>} : <template>".
 func clusterTemplate(c *drain.LogCluster) string {
+	if c == nil {
+		return ""
+	}
 	_, rest, _ := strings.Cut(c.String(), " : ")
 	_, template, _ := strings.Cut(rest, " : ")
 	return template

@@ -922,6 +922,54 @@ func TestLogs_KeyValueStatusStaysApart(t *testing.T) {
 	assert.Equal(t, int64(20), kept, "every status=500 line is kept")
 }
 
+func TestLogs_PunctuatedKeyValueStaysApart(t *testing.T) {
+	// A key=value or key:value token behind leading punctuation is still classified by its value
+	// (R79): a small-integer value keeps the 200 and 500 lines apart.
+	for _, tt := range []struct{ name, ok, other string }{
+		{name: "parentheses", ok: "request %d done (status=200)", other: "request %d done (status=500)"},
+		{name: "brackets", ok: "sync %d finished [code=1]", other: "sync %d finished [code=137]"},
+		{name: "quotes", ok: `request %d done "status=200"`, other: `request %d done "status=500"`},
+		{name: "brace", ok: "{status=200, id=%d}", other: "{status=500, id=%d}"},
+		{name: "JSON key", ok: `{"method":"GET", "status":200, "id":%d}`, other: `{"method":"GET", "status":500, "id":%d}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			records := append(linesOf(80, func(i int) string { return fmt.Sprintf(tt.ok, 100000+i) }),
+				linesOf(20, func(i int) string { return fmt.Sprintf(tt.other, 100080+i) })...)
+			logs := buildLogs(records...)
+			rules := defaultRules(t)
+
+			findings := Logs(logs, rules)
+
+			require.Len(t, findings, 2)
+			ok := findings[0]
+			assert.Equal(t, 80, ok.Records)
+			dropped, kept := replayDrops(t, ok, logs, rules)
+			assert.Equal(t, int64(80), dropped)
+			assert.Equal(t, int64(20), kept, "every other-status line is kept")
+		})
+	}
+}
+
+func TestLogs_TimeLikeNumbersStableAcrossDays(t *testing.T) {
+	// A compact date and epoch times, constant within each pass: they stay wildcards, so the
+	// fingerprint does not change from one day to the next (R79).
+	pass := func(day string, epoch int64) Finding {
+		logs := buildLogs(linesOf(40, func(i int) string {
+			return fmt.Sprintf("job %d finished on %s at %d (%d ms)", 100000+i, day, epoch, epoch*1000)
+		})...)
+		findings := Logs(logs, defaultRules(t))
+		require.Len(t, findings, 1)
+		return findings[0]
+	}
+
+	first, second := pass("20261129", 1764412800), pass("20261130", 1764499200)
+
+	assert.Equal(t, first.Fingerprint, second.Fingerprint)
+	// A masked token is a wildcard whole, its parenthesis too.
+	assert.Equal(t, `^job .*? finished on .*? at .*? .*? ms\)\s*$`, bodyRegexOf(first))
+	assert.Equal(t, bodyRegexOf(first), bodyRegexOf(second))
+}
+
 func TestLogs_WhitespaceTokenIsNotMasked(t *testing.T) {
 	// Only an empty token is masked: a token of blanks, here a line break, stays literal.
 	logs := buildLogs(linesOf(50, func(i int) string { return fmt.Sprintf("multi line %d \n continued here", 100000+i) })...)

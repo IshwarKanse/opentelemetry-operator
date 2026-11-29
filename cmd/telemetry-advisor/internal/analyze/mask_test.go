@@ -28,7 +28,7 @@ func TestIsVariable(t *testing.T) {
 		`"2026-11-29T10:00:00Z",`, "(10.0.0.1)", "[12ms]", `"3f9a2c1b"}`, "1234,", "10:00:00.",
 	}
 	for _, token := range variable {
-		assert.True(t, isVariable(token), "%q", token)
+		assert.NotEqual(t, notVariable, variableClass(token), "%q", token)
 	}
 	literal := []string{
 		"GET", "/healthz", "kube-probe/1.31", "v1.2.3", "1.2.3", "user-12", "id=12", "db-7",
@@ -40,7 +40,7 @@ func TestIsVariable(t *testing.T) {
 		"512Mi", "7d", "3x",
 	}
 	for _, token := range literal {
-		assert.False(t, isVariable(token), "%q", token)
+		assert.Equal(t, notVariable, variableClass(token), "%q", token)
 	}
 }
 
@@ -71,6 +71,16 @@ func TestClassify(t *testing.T) {
 		{token: "ts=2026-11-29T10:00:00Z", slot: slot{kind: keyMaskedSlot, value: "ts="}, class: timeClass},
 		{token: "host:8080", slot: slot{kind: keyMaskedSlot, value: "host:"}, class: numberClass},
 		{token: "trace_id=4bf92f3577b34da6a3ce929d0e0e4736", slot: slot{kind: keyMaskedSlot, value: "trace_id="}, class: hexClass},
+		// Behind leading punctuation, which stays in the key part (R79).
+		{token: "(status=200)", slot: slot{kind: fixedSlot, value: "(status=200)"}},
+		{token: "[code=1]", slot: slot{kind: fixedSlot, value: "[code=1]"}},
+		{token: `"status=500"`, slot: slot{kind: fixedSlot, value: `"status=500"`}},
+		{token: `"status":200,`, slot: slot{kind: fixedSlot, value: `"status":200,`}},
+		{token: "{status=200,", slot: slot{kind: fixedSlot, value: "{status=200,"}},
+		{token: `"ts=2026-11-29T10:00:00Z",`, slot: slot{kind: keyMaskedSlot, value: `"ts=`}, class: timeClass},
+		{token: `"took":1234,`, slot: slot{kind: keyMaskedSlot, value: `"took":`}, class: numberClass},
+		{token: `{"method":"GET",`, slot: slot{kind: drainSlot}},
+		{token: "(http://example.com)", slot: slot{kind: drainSlot}},
 		{token: "method=GET", slot: slot{kind: drainSlot}},
 		{token: "user=bob", slot: slot{kind: drainSlot}},
 		{token: "http://example.com/x", slot: slot{kind: drainSlot}},
@@ -80,6 +90,17 @@ func TestClassify(t *testing.T) {
 		got, class := classify(tt.token)
 		assert.Equal(t, tt.slot, got, "%q", tt.token)
 		assert.Equal(t, tt.class, class, "%q", tt.token)
+	}
+}
+
+func TestVariableClass_TimeLikeNumbers(t *testing.T) {
+	// Compact dates and epoch times are time-like, never restored, so that a template does not
+	// change from day to day (R79).
+	for _, token := range []string{"20261129", "19700101", "21001231", "1764412800", "0946684800", "1764412800123", "4133980799999"} {
+		assert.Equal(t, timeClass, variableClass(token), "%q", token)
+	}
+	for _, token := range []string{"12345678", "19691231", "21010101", "20261332", "0946684799", "4133980800", "9999999999", "0946684799999", "123456789"} {
+		assert.Equal(t, numberClass, variableClass(token), "%q", token)
 	}
 }
 

@@ -6,7 +6,9 @@ package analyze
 import (
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // valueClass is the kind of a value that varies from record to record of one log line.
@@ -55,8 +57,15 @@ var (
 		`)$`)
 	// smallInteger matches an integer of 1 to 3 digits, such as an HTTP status or an exit code.
 	smallInteger = regexp.MustCompile(`^[-+]?\d{1,3}$`)
-	// keyValueToken matches a token of the form key=value or key:value, such as a logfmt field.
-	keyValueToken = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_.\-/]*[=:])(.+)$`)
+	// keyValueToken matches a token, without its leading punctuation, of the form key=value or
+	// key:value, such as a logfmt field, or "key":value, as in JSON.
+	keyValueToken = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_.\-/]*["']?[=:])(.+)$`)
+)
+
+// Epoch times of the years 2000 to 2100, in seconds and milliseconds.
+var (
+	firstEpochSeconds = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+	endEpochSeconds   = time.Date(2101, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
 )
 
 const (
@@ -77,8 +86,9 @@ func splitTokens(body string) []string {
 //     (variableClass) are masked: wildcards of the template whole, which ".*?" matches.
 //   - A small integer (isSmallInteger) is fixed: the layout holds its value, so that lines with
 //     different values are clustered apart and it is never made a wildcard (R70).
-//   - A key=value or key:value token is classified by its value (R75): it is fixed when the value
-//     is a small integer, and masked after its key when the value varies.
+//   - A key=value or key:value token, also behind leading punctuation such as "(status=200)", is
+//     classified by its value (R75, R79): it is fixed when the value is a small integer, and
+//     masked after its key, punctuation included, when the value varies.
 //   - Any other token is Drain's to cluster.
 func classify(token string) (slot, valueClass) {
 	if token == "" {
@@ -90,8 +100,9 @@ func classify(token string) (slot, valueClass) {
 	if isSmallInteger(token) {
 		return slot{kind: fixedSlot, value: token}, notVariable
 	}
-	if m := keyValueToken.FindStringSubmatch(token); m != nil {
-		key, value := m[1], m[2]
+	rest := strings.TrimLeft(token, leadingPunctuation)
+	if m := keyValueToken.FindStringSubmatch(rest); m != nil {
+		key, value := token[:len(token)-len(rest)]+m[1], m[2]
 		if isSmallInteger(value) {
 			return slot{kind: fixedSlot, value: token}, notVariable
 		}
@@ -100,13 +111,6 @@ func classify(token string) (slot, valueClass) {
 		}
 	}
 	return slot{kind: drainSlot}, notVariable
-}
-
-// isVariable reports whether a token, without its surrounding punctuation, is a timestamp, date,
-// clock time, UUID, IPv4 or IPv6 address with an optional port, hex string of 8 characters or
-// more, or number of 4 digits or more, with a decimal point, or with a unit.
-func isVariable(token string) bool {
-	return variableClass(token) != notVariable
 }
 
 // variableClass returns the class of a token, without its surrounding punctuation, that varies
@@ -128,7 +132,7 @@ func variableClass(token string) valueClass {
 		return addressClass
 	}
 	switch {
-	case timeToken.MatchString(core):
+	case timeToken.MatchString(core), isTimeLikeNumber(core):
 		return timeClass
 	case uuidToken.MatchString(core):
 		return uuidClass
@@ -138,6 +142,31 @@ func variableClass(token string) valueClass {
 		return hexClass
 	default:
 		return notVariable
+	}
+}
+
+// isTimeLikeNumber reports whether a string of digits is a compact date (yyyyMMdd) of the years
+// 1970 to 2100, or an epoch time in seconds (10 digits) or milliseconds (13 digits) of the years
+// 2000 to 2100. Such a value is a time, not a code: it is never restored in a template (R79).
+func isTimeLikeNumber(core string) bool {
+	if strings.Trim(core, "0123456789") != "" {
+		return false
+	}
+	switch len(core) {
+	case 8:
+		date, err := time.Parse("20060102", core)
+		return err == nil && date.Year() >= 1970 && date.Year() <= 2100
+	case 10, 13:
+		n, err := strconv.ParseInt(core, 10, 64)
+		if err != nil {
+			return false
+		}
+		if len(core) == 13 {
+			n /= 1000
+		}
+		return n >= firstEpochSeconds && n < endEpochSeconds
+	default:
+		return false
 	}
 }
 
