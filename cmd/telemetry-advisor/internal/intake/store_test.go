@@ -5,6 +5,7 @@ package intake
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -331,4 +332,170 @@ func TestNewStoreWith_Defaults(t *testing.T) {
 	assert.Equal(t, MaxLogRecords, s.maxLogRecords)
 	assert.Equal(t, MaxSpans, s.maxSpans)
 	assert.NotNil(t, s.now)
+}
+
+func TestStore_ByteCapConstants(t *testing.T) {
+	assert.Equal(t, 64<<20, MaxLogBytes)
+	assert.Equal(t, 32<<20, MaxSpanBytes)
+	assert.Equal(t, 160<<20, MaxStoreBytes)
+	s := NewStoreWith(StoreOptions{})
+	assert.Equal(t, int64(MaxLogBytes), s.maxLogBytes)
+	assert.Equal(t, int64(MaxSpanBytes), s.maxSpanBytes)
+	assert.Equal(t, int64(MaxStoreBytes), s.maxStoreBytes)
+}
+
+// logsSize and tracesSize are the OTLP sizes the store counts.
+func logsSize(l plog.Logs) int64 { return int64((&plog.ProtoMarshaler{}).LogsSize(l)) }
+
+func tracesSize(t ptrace.Traces) int64 {
+	return int64((&ptrace.ProtoMarshaler{}).TracesSize(t))
+}
+
+// checkBytes asserts that the store's byte counters are the sums of the sizes of what it holds.
+func checkBytes(t *testing.T, s *Store) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total int64
+	for name, c := range s.collectors {
+		var logBytes, spanBytes int64
+		for _, b := range c.logs {
+			assert.Equal(t, logsSize(b.logs), b.bytes, "%s: a log batch", name)
+			logBytes += b.bytes
+		}
+		for _, b := range c.traces {
+			assert.Equal(t, tracesSize(b.traces), b.bytes, "%s: a trace batch", name)
+			spanBytes += b.bytes
+		}
+		assert.Equal(t, logBytes, c.logBytes, "%s: log bytes", name)
+		assert.Equal(t, spanBytes, c.spanBytes, "%s: span bytes", name)
+		total += logBytes + spanBytes
+	}
+	assert.Equal(t, total, s.bytes, "store bytes")
+}
+
+func TestStore_LogByteCap(t *testing.T) {
+	clk := &clock{t: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	start := clk.now()
+	batch := func(i int) plog.Logs { return logsWithBodies(fmt.Sprintf("b%d %s", i, strings.Repeat("a", 1000))) }
+	size := logsSize(batch(0))
+	s := NewStoreWith(StoreOptions{Window: time.Hour, MaxLogBytes: 3*size + size/2, Now: clk.now})
+	var arrivals []time.Time
+	for i := range 5 {
+		arrivals = append(arrivals, clk.now())
+		s.AddLogs("gw", batch(i))
+		clk.advance(time.Minute)
+	}
+
+	sample := s.Snapshot("gw")
+
+	// The oldest batches went first, and the sample starts at the newest evicted one.
+	require.Len(t, bodies(sample.Logs), 3)
+	assert.True(t, strings.HasPrefix(bodies(sample.Logs)[0], "b2 "))
+	assert.Equal(t, arrivals[1], sample.Since)
+	assert.Equal(t, start, sample.FirstReceived)
+	checkBytes(t, s)
+}
+
+func TestStore_SpanByteCap(t *testing.T) {
+	clk := &clock{t: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	start := clk.now()
+	batch := func(i int) ptrace.Traces { return tracesWithNames(fmt.Sprintf("b%d %s", i, strings.Repeat("a", 1000))) }
+	size := tracesSize(batch(0))
+	s := NewStoreWith(StoreOptions{Window: time.Hour, MaxSpanBytes: 2*size + size/2, Now: clk.now})
+	for i := range 4 {
+		s.AddTraces("gw", batch(i))
+		clk.advance(time.Minute)
+	}
+
+	sample := s.Snapshot("gw")
+
+	names := spanNames(sample.Traces)
+	require.Len(t, names, 2)
+	assert.True(t, strings.HasPrefix(names[0], "b2 "))
+	assert.Equal(t, start.Add(time.Minute), sample.Since)
+	assert.Equal(t, start, sample.FirstReceived)
+	checkBytes(t, s)
+}
+
+func TestStore_BatchOverByteCapIsNotKept(t *testing.T) {
+	s := NewStoreWith(StoreOptions{Window: time.Hour, MaxLogBytes: 100, MaxSpanBytes: 100})
+
+	s.AddLogs("gw", logsWithBodies(strings.Repeat("a", 1000)))
+	s.AddTraces("gw", tracesWithNames(strings.Repeat("a", 1000)))
+
+	assert.Empty(t, s.Collectors())
+	sample := s.Snapshot("gw")
+	assert.Zero(t, sample.Logs.LogRecordCount())
+	assert.Zero(t, sample.Traces.SpanCount())
+	checkBytes(t, s)
+}
+
+func TestStore_StoreByteCapEvictsFromTheLargestCollector(t *testing.T) {
+	clk := &clock{t: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	start := clk.now()
+	logBatch := func(i int) plog.Logs { return logsWithBodies(fmt.Sprintf("b%d %s", i, strings.Repeat("a", 1000))) }
+	size := logsSize(logBatch(0))
+	s := NewStoreWith(StoreOptions{Window: time.Hour, MaxStoreBytes: 5*size + size/2, Now: clk.now})
+	for i := range 4 {
+		s.AddLogs("big", logBatch(i))
+		clk.advance(time.Minute)
+	}
+	smallStart := clk.now()
+	s.AddLogs("small", logBatch(0))
+	clk.advance(time.Minute)
+
+	// The sixth batch is over the store's cap: the largest collector gives up its oldest batch,
+	// though the batch arrived at the other one.
+	s.AddLogs("small", logBatch(1))
+
+	big, small := s.Snapshot("big"), s.Snapshot("small")
+	require.Len(t, bodies(big.Logs), 3)
+	assert.True(t, strings.HasPrefix(bodies(big.Logs)[0], "b1 "))
+	assert.Equal(t, start, big.Since)
+	assert.Equal(t, start, big.FirstReceived)
+	assert.Len(t, bodies(small.Logs), 2)
+	assert.Equal(t, smallStart, small.Since)
+	checkBytes(t, s)
+
+	// Spans count too, and the oldest batch of either signal goes first.
+	s.AddTraces("small", tracesWithNames(strings.Repeat("s", 3000)))
+	checkBytes(t, s)
+	s.mu.Lock()
+	total := s.bytes
+	s.mu.Unlock()
+	assert.LessOrEqual(t, total, 5*size+size/2)
+	assert.Equal(t, start, s.Snapshot("big").FirstReceived)
+	assert.Equal(t, smallStart, s.Snapshot("small").FirstReceived)
+}
+
+func TestStore_StoreByteCapTieGoesByName(t *testing.T) {
+	batch := logsWithBodies(strings.Repeat("a", 1000))
+	size := logsSize(batch)
+	s := NewStoreWith(StoreOptions{Window: time.Hour, MaxStoreBytes: 2*size + size/2})
+	s.AddLogs("b", batch)
+	s.AddLogs("a", batch)
+
+	// "a" and "b" hold the same bytes when the third batch arrives: "a" gives up its batch.
+	s.AddLogs("c", batch)
+
+	assert.Equal(t, []string{"b", "c"}, s.Collectors())
+	checkBytes(t, s)
+}
+
+func TestStore_ByteCountersStayExact(t *testing.T) {
+	clk := &clock{t: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	s := NewStoreWith(StoreOptions{Window: 10 * time.Minute, MaxLogRecords: 7, MaxSpans: 5, MaxLogBytes: 3000, MaxSpanBytes: 2000, MaxStoreBytes: 6000, Now: clk.now})
+	for i := range 40 {
+		collector := fmt.Sprintf("c%d", i%3)
+		s.AddLogs(collector, numberedLogs(fmt.Sprintf("%s-%d-%s", collector, i, strings.Repeat("x", i*10)), 1+i%4))
+		if i%2 == 0 {
+			s.AddTraces(collector, tracesWithNames(fmt.Sprintf("span-%d-%s", i, strings.Repeat("y", i*7)), "other"))
+		}
+		clk.advance(time.Minute)
+		checkBytes(t, s)
+	}
+	clk.advance(time.Hour)
+	assert.Empty(t, s.Collectors())
+	checkBytes(t, s)
 }

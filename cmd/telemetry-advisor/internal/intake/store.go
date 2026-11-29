@@ -24,6 +24,17 @@ const (
 	// MaxSpans is the most spans the store keeps per collector; the oldest go first. Evicting
 	// spans can leave part of a trace behind: the trace analysis must check whole traces.
 	MaxSpans = 100_000
+	// MaxLogBytes is the most OTLP bytes of log records the store keeps per collector; the oldest
+	// batches go first. The record caps alone did not bound memory: cluster log records of a few
+	// KiB each exhausted the advisor's 512Mi.
+	MaxLogBytes = 64 << 20
+	// MaxSpanBytes is the most OTLP bytes of spans the store keeps per collector; the oldest
+	// batches go first.
+	MaxSpanBytes = 32 << 20
+	// MaxStoreBytes is the most OTLP bytes the store keeps across all collectors. Over it, the
+	// collector that holds the most bytes gives up its oldest batch. An analysis pass copies one
+	// collector at a time (Snapshot), so the store and one copy are what a pass holds.
+	MaxStoreBytes = 160 << 20
 	// MaxCollectors is the most collectors the store and the receiver's counters track. The
 	// collector name comes from an unauthenticated header that any pod can set, so it must not
 	// grow memory without bound.
@@ -57,10 +68,15 @@ type Store struct {
 	window        time.Duration
 	maxLogRecords int
 	maxSpans      int
+	maxLogBytes   int64
+	maxSpanBytes  int64
+	maxStoreBytes int64
 	now           func() time.Time
 
 	mu         sync.Mutex
 	collectors map[string]*collectorData
+	// bytes is the OTLP size of all the batches the store holds.
+	bytes int64
 }
 
 // collectorData is what the store holds for one collector, each signal in arrival order.
@@ -71,20 +87,26 @@ type collectorData struct {
 	capped     time.Time
 	logs       []logBatch
 	logRecords int
+	logBytes   int64
 	traces     []traceBatch
 	spans      int
+	spanBytes  int64
 }
 
+// A batch is what one export brought, with its OTLP size: the size of the batch as one
+// message, which ProtoMarshaler computes without marshaling.
 type logBatch struct {
 	at      time.Time
 	logs    plog.Logs
 	records int
+	bytes   int64
 }
 
 type traceBatch struct {
 	at     time.Time
 	traces ptrace.Traces
 	spans  int
+	bytes  int64
 }
 
 // NewStore returns a store that keeps the telemetry of the last window. A window that is zero
@@ -94,11 +116,15 @@ func NewStore(window time.Duration) *Store {
 }
 
 // StoreOptions are the window, limits and clock of a store. A zero field takes its default: the
-// advisor's default window, MaxLogRecords, MaxSpans and time.Now.
+// advisor's default window, MaxLogRecords, MaxSpans, MaxLogBytes, MaxSpanBytes, MaxStoreBytes and
+// time.Now.
 type StoreOptions struct {
 	Window        time.Duration
 	MaxLogRecords int
 	MaxSpans      int
+	MaxLogBytes   int64
+	MaxSpanBytes  int64
+	MaxStoreBytes int64
 	Now           func() time.Time
 }
 
@@ -113,6 +139,15 @@ func NewStoreWith(o StoreOptions) *Store {
 	if o.MaxSpans <= 0 {
 		o.MaxSpans = MaxSpans
 	}
+	if o.MaxLogBytes <= 0 {
+		o.MaxLogBytes = MaxLogBytes
+	}
+	if o.MaxSpanBytes <= 0 {
+		o.MaxSpanBytes = MaxSpanBytes
+	}
+	if o.MaxStoreBytes <= 0 {
+		o.MaxStoreBytes = MaxStoreBytes
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -120,6 +155,9 @@ func NewStoreWith(o StoreOptions) *Store {
 		window:        o.Window,
 		maxLogRecords: o.MaxLogRecords,
 		maxSpans:      o.MaxSpans,
+		maxLogBytes:   o.MaxLogBytes,
+		maxSpanBytes:  o.MaxSpanBytes,
+		maxStoreBytes: o.MaxStoreBytes,
 		now:           o.Now,
 		collectors:    map[string]*collectorData{},
 	}
@@ -138,7 +176,9 @@ func (s *Store) SetWindow(window time.Duration) {
 }
 
 // AddLogs stores a copy of the log records l that collector sent, without the tap's
-// telemetryadvisor.rand attribute. It ignores a collector beyond MaxCollectors.
+// telemetryadvisor.rand attribute. It ignores a collector beyond MaxCollectors. Then it evicts,
+// oldest first, what is over the collector's caps of MaxLogRecords and MaxLogBytes, and what is
+// over the store's MaxStoreBytes.
 func (s *Store) AddLogs(collector string, l plog.Logs) {
 	records := l.LogRecordCount()
 	if records == 0 {
@@ -153,6 +193,7 @@ func (s *Store) AddLogs(collector string, l plog.Logs) {
 			}
 		}
 	}
+	size := logsBytes(logs)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,25 +203,35 @@ func (s *Store) AddLogs(collector string, l plog.Logs) {
 		return
 	}
 	s.expire(c, now)
-	c.logs = append(c.logs, logBatch{at: now, logs: logs, records: records})
+	c.logs = append(c.logs, logBatch{at: now, logs: logs, records: records, bytes: size})
 	c.logRecords += records
+	c.logBytes += size
+	s.bytes += size
 	for c.logRecords > s.maxLogRecords {
 		oldest := &c.logs[0]
-		c.capped = oldest.at
 		excess := c.logRecords - s.maxLogRecords
 		if oldest.records > excess {
+			c.capAt(oldest.at)
 			dropFirstLogRecords(oldest.logs, excess)
 			oldest.records -= excess
 			c.logRecords -= excess
+			trimmed := logsBytes(oldest.logs)
+			c.logBytes -= oldest.bytes - trimmed
+			s.bytes -= oldest.bytes - trimmed
+			oldest.bytes = trimmed
 			break
 		}
-		c.logRecords -= oldest.records
-		c.logs = dropFront(c.logs, 1)
+		s.evictOldestLogs(c)
 	}
+	for c.logBytes > s.maxLogBytes {
+		s.evictOldestLogs(c)
+	}
+	s.enforceStoreBytes(now)
 }
 
 // AddTraces stores a copy of the spans t that collector sent. It ignores a collector beyond
-// MaxCollectors.
+// MaxCollectors. Then it evicts, oldest first, what is over the collector's caps of MaxSpans and
+// MaxSpanBytes, and what is over the store's MaxStoreBytes.
 func (s *Store) AddTraces(collector string, t ptrace.Traces) {
 	spans := t.SpanCount()
 	if spans == 0 {
@@ -188,6 +239,7 @@ func (s *Store) AddTraces(collector string, t ptrace.Traces) {
 	}
 	traces := ptrace.NewTraces()
 	t.CopyTo(traces)
+	size := tracesBytes(traces)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -197,21 +249,98 @@ func (s *Store) AddTraces(collector string, t ptrace.Traces) {
 		return
 	}
 	s.expire(c, now)
-	c.traces = append(c.traces, traceBatch{at: now, traces: traces, spans: spans})
+	c.traces = append(c.traces, traceBatch{at: now, traces: traces, spans: spans, bytes: size})
 	c.spans += spans
+	c.spanBytes += size
+	s.bytes += size
 	for c.spans > s.maxSpans {
 		oldest := &c.traces[0]
-		c.capped = oldest.at
 		excess := c.spans - s.maxSpans
 		if oldest.spans > excess {
+			c.capAt(oldest.at)
 			dropFirstSpans(oldest.traces, excess)
 			oldest.spans -= excess
 			c.spans -= excess
+			trimmed := tracesBytes(oldest.traces)
+			c.spanBytes -= oldest.bytes - trimmed
+			s.bytes -= oldest.bytes - trimmed
+			oldest.bytes = trimmed
 			break
 		}
-		c.spans -= oldest.spans
-		c.traces = dropFront(c.traces, 1)
+		s.evictOldestTraces(c)
 	}
+	for c.spanBytes > s.maxSpanBytes {
+		s.evictOldestTraces(c)
+	}
+	s.enforceStoreBytes(now)
+}
+
+// evictOldestLogs evicts the oldest log batch of c for a cap.
+func (s *Store) evictOldestLogs(c *collectorData) {
+	oldest := c.logs[0]
+	c.capAt(oldest.at)
+	c.logRecords -= oldest.records
+	c.logBytes -= oldest.bytes
+	s.bytes -= oldest.bytes
+	c.logs = dropFront(c.logs, 1)
+}
+
+// evictOldestTraces evicts the oldest trace batch of c for a cap.
+func (s *Store) evictOldestTraces(c *collectorData) {
+	oldest := c.traces[0]
+	c.capAt(oldest.at)
+	c.spans -= oldest.spans
+	c.spanBytes -= oldest.bytes
+	s.bytes -= oldest.bytes
+	c.traces = dropFront(c.traces, 1)
+}
+
+// enforceStoreBytes evicts batches until the store holds at most MaxStoreBytes: each time the
+// oldest batch, of either signal, of the collector that holds the most bytes (the first by name
+// on a tie). It first expires every collector's batches that left the window.
+func (s *Store) enforceStoreBytes(now time.Time) {
+	if s.bytes <= s.maxStoreBytes {
+		return
+	}
+	for _, c := range s.collectors {
+		s.expire(c, now)
+	}
+	for s.bytes > s.maxStoreBytes {
+		var largest *collectorData
+		for _, name := range slices.Sorted(maps.Keys(s.collectors)) {
+			c := s.collectors[name]
+			if largest == nil || c.logBytes+c.spanBytes > largest.logBytes+largest.spanBytes {
+				largest = c
+			}
+		}
+		switch {
+		case len(largest.logs) == 0 && len(largest.traces) == 0:
+			// The counters would be wrong; never loop on them.
+			return
+		case len(largest.logs) == 0:
+			s.evictOldestTraces(largest)
+		case len(largest.traces) == 0 || !largest.traces[0].at.Before(largest.logs[0].at):
+			s.evictOldestLogs(largest)
+		default:
+			s.evictOldestTraces(largest)
+		}
+	}
+}
+
+// capAt records that a cap evicted, wholly or in part, a batch that arrived at t.
+func (c *collectorData) capAt(t time.Time) {
+	if t.After(c.capped) {
+		c.capped = t
+	}
+}
+
+// logsBytes and tracesBytes are the OTLP sizes of a batch as one message.
+func logsBytes(l plog.Logs) int64 {
+	return int64((&plog.ProtoMarshaler{}).LogsSize(l))
+}
+
+func tracesBytes(t ptrace.Traces) int64 {
+	return int64((&ptrace.ProtoMarshaler{}).TracesSize(t))
 }
 
 // Snapshot returns a copy of what the store holds for collector from the start of the sample
@@ -288,12 +417,16 @@ func (s *Store) expire(c *collectorData, now time.Time) {
 	expired := 0
 	for expired < len(c.logs) && c.logs[expired].at.Before(start) {
 		c.logRecords -= c.logs[expired].records
+		c.logBytes -= c.logs[expired].bytes
+		s.bytes -= c.logs[expired].bytes
 		expired++
 	}
 	c.logs = dropFront(c.logs, expired)
 	expired = 0
 	for expired < len(c.traces) && c.traces[expired].at.Before(start) {
 		c.spans -= c.traces[expired].spans
+		c.spanBytes -= c.traces[expired].bytes
+		s.bytes -= c.traces[expired].bytes
 		expired++
 	}
 	c.traces = dropFront(c.traces, expired)
