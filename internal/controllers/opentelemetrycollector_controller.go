@@ -32,6 +32,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
@@ -367,7 +369,32 @@ func (r *OpenTelemetryCollectorReconciler) SetupWithManager(mgr ctrl.Manager) er
 		For(&v1beta1.OpenTelemetryCollector{})
 	ownAll(ctrlBuilder, r.GetOwnedResourceTypes())
 
+	// A collector's configuration includes the telemetry policies that select it. A policy that
+	// is created, changed or deleted requeues every collector in its namespace, not only those it
+	// names or selects now: a deleted policy, or one whose targets changed, may have been applied
+	// to others.
+	if featuregate.EnableTelemetryPolicy.IsEnabled() {
+		ctrlBuilder.Watches(
+			&v1alpha1.TelemetryPolicy{},
+			handler.EnqueueRequestsFromMapFunc(r.collectorsInNamespace),
+		)
+	}
+
 	return ctrlBuilder.Complete(r)
+}
+
+// collectorsInNamespace returns a request for every OpenTelemetryCollector in the namespace of obj.
+func (r *OpenTelemetryCollectorReconciler) collectorsInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
+	collectors := &v1beta1.OpenTelemetryCollectorList{}
+	if err := r.List(ctx, collectors, client.InNamespace(obj.GetNamespace())); err != nil {
+		r.log.Error(err, "failed to list collectors", "namespace", obj.GetNamespace())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(collectors.Items))
+	for _, col := range collectors.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&col)})
+	}
+	return requests
 }
 
 // SetupCaches sets up caching and indexing for our controller.

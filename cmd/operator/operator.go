@@ -230,6 +230,25 @@ func runOperator(cfg config.Config, configFile string, opts zap.Options, feature
 		setupLog.Info("ClusterObservability feature is disabled")
 	}
 
+	switch {
+	case !featuregate.EnableTelemetryPolicy.IsEnabled():
+		setupLog.Info("TelemetryPolicy feature is disabled")
+	case result.Config.CollectorAvailability != collector.Available:
+		// The TelemetryPolicy reconciler watches collectors, so it needs their CRDs.
+		setupLog.Info("TelemetryPolicy feature is enabled, but the OpenTelemetryCollector CRDs are not available; not starting the TelemetryPolicy controller")
+	default:
+		setupLog.Info("TelemetryPolicy feature is enabled")
+		err := controllers.NewTelemetryPolicyReconciler(
+			mgr.GetClient(),
+			mgr.GetScheme(),
+			ctrl.Log.WithName("controllers").WithName("TelemetryPolicy"),
+		).SetupWithManager(mgr)
+		if err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "TelemetryPolicy")
+			os.Exit(1)
+		}
+	}
+
 	// Setup pod-webhook replica controller to maintain desired replica count.
 	// On OpenShift with OLM, this ensures replicas survive upgrades (OLM resets to CSV default).
 	if result.Config.OpenShiftRoutesAvailability == openshift.RoutesAvailable {

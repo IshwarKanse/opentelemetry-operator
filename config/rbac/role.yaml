@@ -192,6 +192,7 @@ rules:
   - opentelemetrycollectors/finalizers
   - opentelemetrycollectors/status
   - targetallocators/status
+  - telemetrypolicies/status
   verbs:
   - get
   - patch
