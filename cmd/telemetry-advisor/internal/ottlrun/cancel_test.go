@@ -339,9 +339,16 @@ func doublingConfig(pairs int) map[string]any {
 // pass output, not only through the Result, because Run reports an aborted pass
 // from the guard alone: only consumeErr proves the wrapped span functions
 // themselves refused to run.
+//
+// Twenty doublings can finish between two heap samples, and the parse alone can
+// trip a small heap budget under -race, so the guard is tripped through
+// beforeConsume, where a real trip lands, and the heap budget is out of reach.
+// TestRun_UnconditionalCopyMetricIsContained covers a real heap trip.
 func TestRun_AttributeDoublingIsContained(t *testing.T) {
 	setPassBudget(t, 2*time.Second)
-	setHeapBudget(t, 8<<20, 2*time.Millisecond)
+	setHeapBudget(t, 1<<40, 2*time.Millisecond)
+	beforeConsume = func(g *passGuard) { g.trip(errors.New("aborted: pretend the heap budget tripped")) }
+	t.Cleanup(func() { beforeConsume = nil })
 
 	out := runPrimaryPass(context.Background(), "transform", SignalTraces, doublingConfig(20), spansInput(t))
 	if out.abortErr == nil {
@@ -373,9 +380,16 @@ func TestRun_AttributeDoublingIsContained(t *testing.T) {
 // If upstream adds WithResourceFunctions (or an equivalent) and this engine
 // wraps it, consumeErr will stop being nil here and this test must be replaced
 // with the same assertions as TestRun_AttributeDoublingIsContained.
+//
+// The doubling can finish before the watchdog's first heap sample, and the parse
+// alone can trip a small heap budget under -race, so the guard is tripped through
+// beforeConsume, where a real trip lands, and the heap budget is out of reach:
+// the resource functions then always run with a tripped guard.
 func TestRun_ResourceContextIsNotCooperativelyCancellable(t *testing.T) {
 	setPassBudget(t, 2*time.Second)
-	setHeapBudget(t, 1<<20, 2*time.Millisecond)
+	setHeapBudget(t, 1<<40, 2*time.Millisecond)
+	beforeConsume = func(g *passGuard) { g.trip(errors.New("aborted: pretend the heap budget tripped")) }
+	t.Cleanup(func() { beforeConsume = nil })
 
 	statements := make([]any, 0, 40)
 	for range 20 {

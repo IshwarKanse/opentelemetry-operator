@@ -1,0 +1,256 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package candidate
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/yaml"
+
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/analyze"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/protect"
+)
+
+// rules returns the protection rules of a spec.protect, failing the test on an error.
+func rules(t *testing.T, spec v1alpha1.AdvisorProtect) protect.Rules {
+	t.Helper()
+	r, err := protect.FromSpec(spec)
+	require.NoError(t, err)
+	return r
+}
+
+// probeFinding is a log finding of health probe lines, as the analysis makes it.
+func probeFinding(hasSeverity bool) analyze.Finding {
+	return analyze.Finding{
+		Signal:      analyze.SignalLogs,
+		Kind:        analyze.KindProbe,
+		Fingerprint: "0123456789ab",
+		Title:       "Health probe logs in ingress-nginx/controller",
+		Match: []v1alpha1.Matcher{
+			{ResourceAttribute: "k8s.namespace.name", Exact: new("ingress-nginx")},
+			{ResourceAttribute: "k8s.container.name", Exact: new("controller")},
+			{LogField: "body", Regex: new(`^GET /healthz 200 .*? kube-probe/1\.31`)},
+		},
+		HasSeverity: hasSeverity,
+		Records:     600,
+	}
+}
+
+func TestPolicy_CarriesExclusions(t *testing.T) {
+	r := rules(t, v1alpha1.AdvisorProtect{})
+	f := probeFinding(true)
+
+	p := Policy(f, "gw", "observability", r)
+
+	assert.Equal(t, "advisor-0123456789ab", p.Name)
+	assert.Equal(t, "observability", p.Namespace)
+	assert.Equal(t, v1alpha1.GroupVersion.String(), p.APIVersion)
+	assert.Equal(t, "TelemetryPolicy", p.Kind)
+	require.Len(t, p.Spec.TargetRefs, 1)
+	assert.Equal(t, "gw", p.Spec.TargetRefs[0].Name)
+	assert.Nil(t, p.Spec.Selector)
+
+	policy := p.Spec.Policy
+	assert.Equal(t, p.Name, policy.ID)
+	assert.Equal(t, f.Title, policy.Name)
+	assert.Nil(t, policy.Trace)
+	require.NotNil(t, policy.Log)
+	assert.Equal(t, "none", policy.Log.Keep)
+	assert.Nil(t, policy.Log.Transform)
+
+	// The finding's matchers, then the exclusions of the protection rules.
+	exclusions := r.Exclusions(true)
+	require.NotEmpty(t, exclusions)
+	require.Len(t, policy.Log.Match, len(f.Match)+len(exclusions))
+	assert.Equal(t, f.Match, policy.Log.Match[:len(f.Match)])
+	assert.Equal(t, exclusions, policy.Log.Match[len(f.Match):])
+
+	last := policy.Log.Match[len(policy.Log.Match)-1]
+	assert.Equal(t, "severity_text", last.LogField)
+	assert.True(t, last.Negate)
+	assert.True(t, last.CaseInsensitive)
+	require.NotNil(t, last.Regex)
+	assert.Contains(t, *last.Regex, "error")
+}
+
+func TestPolicy_WithoutSeverityExcludesByBody(t *testing.T) {
+	r := rules(t, v1alpha1.AdvisorProtect{LogTypes: []string{"audit"}})
+	f := probeFinding(false)
+
+	p := Policy(f, "gw", "observability", r)
+
+	exclusions := r.Exclusions(false)
+	require.Len(t, p.Spec.Policy.Log.Match, len(f.Match)+len(exclusions))
+	assert.Equal(t, exclusions, p.Spec.Policy.Log.Match[len(f.Match):])
+	var body, logType bool
+	for _, m := range p.Spec.Policy.Log.Match[len(f.Match):] {
+		assert.True(t, m.Negate)
+		body = body || m.LogField == "body"
+		logType = logType || m.ResourceAttribute == protect.LogTypeAttribute
+	}
+	assert.True(t, body, "a body exclusion")
+	assert.True(t, logType, "a log type exclusion")
+}
+
+func TestPolicy_DoesNotShareTheFindingsMatchers(t *testing.T) {
+	r := rules(t, v1alpha1.AdvisorProtect{})
+	f := probeFinding(true)
+
+	p := Policy(f, "gw", "observability", r)
+	*p.Spec.Policy.Log.Match[0].Exact = "changed"
+	p.Spec.Policy.Log.Match[1].Negate = true
+
+	assert.Equal(t, "ingress-nginx", *f.Match[0].Exact)
+	assert.False(t, f.Match[1].Negate)
+}
+
+func TestManifest_HasLinkAnnotation(t *testing.T) {
+	p := Policy(probeFinding(true), "gw", "observability", rules(t, v1alpha1.AdvisorProtect{}))
+
+	manifest, err := Manifest(p, "advisor-0123456789ab")
+	require.NoError(t, err)
+	t.Logf("manifest:\n%s", manifest)
+
+	var got v1alpha1.TelemetryPolicy
+	require.NoError(t, yaml.UnmarshalStrict([]byte(manifest), &got))
+	assert.Equal(t, "advisor-0123456789ab", got.Annotations[v1alpha1.AdvisorAnnotationRecommendation])
+	assert.Equal(t, v1alpha1.GroupVersion.String(), got.APIVersion)
+	assert.Equal(t, "TelemetryPolicy", got.Kind)
+	assert.Equal(t, p.Name, got.Name)
+	assert.Equal(t, p.Namespace, got.Namespace)
+	assert.Equal(t, p.Spec, got.Spec)
+}
+
+func TestManifest_IsClean(t *testing.T) {
+	p := Policy(probeFinding(true), "gw", "observability", rules(t, v1alpha1.AdvisorProtect{}))
+
+	manifest, err := Manifest(p, "advisor-0123456789ab")
+	require.NoError(t, err)
+
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(manifest), &doc))
+	assert.ElementsMatch(t, []string{"apiVersion", "kind", "metadata", "spec"}, keys(doc))
+	metadata, ok := doc["metadata"].(map[string]any)
+	require.True(t, ok)
+	assert.ElementsMatch(t, []string{"name", "namespace", "annotations"}, keys(metadata))
+	assertNoEmptyValues(t, "", doc)
+	assert.NotContains(t, manifest, "status")
+	assert.NotContains(t, manifest, "creationTimestamp")
+}
+
+func TestManifest_RoundTripPassesTheCRDRules(t *testing.T) {
+	for name, protectSpec := range map[string]v1alpha1.AdvisorProtect{
+		"default":   {},
+		"log types": {LogTypes: []string{"audit", "infrastructure"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := Policy(probeFinding(true), "gw", "observability", rules(t, protectSpec))
+
+			manifest, err := Manifest(p, "advisor-0123456789ab")
+			require.NoError(t, err)
+
+			var got v1alpha1.TelemetryPolicy
+			require.NoError(t, yaml.UnmarshalStrict([]byte(manifest), &got))
+			assertValidPolicy(t, got)
+		})
+	}
+}
+
+func TestManifest_Errors(t *testing.T) {
+	r := rules(t, v1alpha1.AdvisorProtect{})
+
+	_, err := Manifest(Policy(probeFinding(true), "gw", "observability", r), "")
+	require.Error(t, err, "an empty recommendation name")
+
+	tooMany := probeFinding(true)
+	for len(tooMany.Match) <= maxMatchers {
+		tooMany.Match = append(tooMany.Match, v1alpha1.Matcher{LogAttribute: "a", Exists: new(true)})
+	}
+	_, err = Manifest(Policy(tooMany, "gw", "observability", r), "advisor-0123456789ab")
+	require.Error(t, err, "more matchers than the CRD allows")
+}
+
+func keys(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// assertNoEmptyValues fails for an empty string, map or list, or a null, anywhere in v.
+func assertNoEmptyValues(t *testing.T, path string, v any) {
+	t.Helper()
+	switch value := v.(type) {
+	case nil:
+		t.Errorf("%s is null", path)
+	case string:
+		assert.NotEmpty(t, value, path)
+	case map[string]any:
+		assert.NotEmpty(t, value, path)
+		for k, item := range value {
+			assertNoEmptyValues(t, path+"."+k, item)
+		}
+	case []any:
+		assert.NotEmpty(t, value, path)
+		for i, item := range value {
+			assertNoEmptyValues(t, fmt.Sprintf("%s[%d]", path, i), item)
+		}
+	}
+}
+
+// keepPattern is the CRD's pattern of spec.policy.log.keep, verbatim.
+var keepPattern = regexp.MustCompile(`^(all|none|(100|[1-9]?[0-9])%|[0-9]+/(s|m))$`) //nolint:gocritic // the CRD's pattern, kept verbatim
+
+// assertValidPolicy checks a policy against the structural and CEL rules of the TelemetryPolicy
+// CRD: exactly one of targetRefs or selector, exactly one of log or trace, 1 to 32 matchers, each
+// with exactly one field key and one match key, and the enums and pattern of the fields it sets.
+func assertValidPolicy(t *testing.T, p v1alpha1.TelemetryPolicy) {
+	t.Helper()
+	assert.NotEmpty(t, p.Name)
+	assert.NotEqual(t, len(p.Spec.TargetRefs) > 0, p.Spec.Selector != nil, "exactly one of targetRefs or selector")
+	for _, ref := range p.Spec.TargetRefs {
+		assert.NotEmpty(t, ref.Name)
+	}
+	policy := p.Spec.Policy
+	assert.NotEmpty(t, policy.ID)
+	assert.NotEmpty(t, policy.Name)
+	require.NotEqual(t, policy.Log != nil, policy.Trace != nil, "exactly one of log or trace")
+	require.NotNil(t, policy.Log)
+	assert.Regexp(t, keepPattern, policy.Log.Keep)
+	assert.GreaterOrEqual(t, len(policy.Log.Match), 1)
+	assert.LessOrEqual(t, len(policy.Log.Match), 32)
+	for i, m := range policy.Log.Match {
+		fields := count(m.LogField != "", m.LogAttribute != "", m.ResourceAttribute != "", m.ScopeAttribute != "", m.TraceField != "", m.SpanAttribute != "")
+		assert.Equal(t, 1, fields, "match[%d] field keys", i)
+		keys := count(m.Exact != nil, m.Regex != nil, m.StartsWith != nil, m.EndsWith != nil, m.Contains != nil, m.Exists != nil)
+		assert.Equal(t, 1, keys, "match[%d] match keys", i)
+		if m.LogField != "" {
+			assert.Contains(t, []string{"body", "severity_text"}, m.LogField, "match[%d] logField", i)
+		}
+		assert.Empty(t, m.TraceField, "match[%d] traceField in a log policy", i)
+		assert.Empty(t, m.SpanAttribute, "match[%d] spanAttribute in a log policy", i)
+		if m.Regex != nil {
+			_, err := regexp.Compile(*m.Regex)
+			assert.NoError(t, err, "match[%d] regex", i)
+		}
+	}
+	assert.False(t, strings.ContainsAny(policy.Name, "\n\r"), "a single-line name")
+}
+
+func count(values ...bool) int {
+	n := 0
+	for _, v := range values {
+		if v {
+			n++
+		}
+	}
+	return n
+}
