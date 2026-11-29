@@ -71,3 +71,15 @@ func TestWatchNamespaceFlag(t *testing.T) {
 	require.NoError(t, ApplyCLI(&c))
 	require.Equal(t, "foo,bar", c.WatchNamespace)
 }
+
+func TestTelemetryAdvisorImageFlag(t *testing.T) {
+	oldArgs := args
+	args = []string{"--telemetry-advisor-image=registry.example/telemetry-advisor:dev"}
+	t.Cleanup(func() {
+		args = oldArgs
+	})
+	c := New()
+	require.Equal(t, "ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor:0.0.0", c.TelemetryAdvisorImage)
+	require.NoError(t, ApplyCLI(&c))
+	require.Equal(t, "registry.example/telemetry-advisor:dev", c.TelemetryAdvisorImage)
+}

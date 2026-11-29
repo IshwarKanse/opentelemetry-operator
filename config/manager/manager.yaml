@@ -73,5 +73,7 @@ spec:
             value: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.164.0
           - name: RELATED_IMAGE_TARGET_ALLOCATOR
             value: ghcr.io/open-telemetry/opentelemetry-operator/target-allocator:0.164.0
+          - name: RELATED_IMAGE_TELEMETRY_ADVISOR
+            value: ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor:0.164.0
       serviceAccountName: controller-manager
       terminationGracePeriodSeconds: 10

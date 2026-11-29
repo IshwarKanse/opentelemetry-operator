@@ -89,6 +89,7 @@ Default container images are version-tagged at build time. In OLM deployments, `
 | `collector-image` | `--collector-image` | `RELATED_IMAGE_COLLECTOR` |
 | `targetallocator-image` | `--target-allocator-image` | `RELATED_IMAGE_TARGET_ALLOCATOR` |
 | `operatoropampbridge-image` | `--operator-opamp-bridge-image` | `RELATED_IMAGE_OPERATOR_OPAMP_BRIDGE` |
+| `telemetryadvisor-image` | `--telemetry-advisor-image` | `RELATED_IMAGE_TELEMETRY_ADVISOR` |
 | `auto-instrumentation-java-image` | `--auto-instrumentation-java-image` | `RELATED_IMAGE_AUTO_INSTRUMENTATION_JAVA` |
 | `auto-instrumentation-node-js-image` | `--auto-instrumentation-nodejs-image` | `RELATED_IMAGE_AUTO_INSTRUMENTATION_NODEJS` |
 | `auto-instrumentation-php-image` | `--auto-instrumentation-php-image` | `RELATED_IMAGE_AUTO_INSTRUMENTATION_PHP` |

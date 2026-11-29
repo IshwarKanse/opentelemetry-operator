@@ -70,6 +70,9 @@ TARGETALLOCATOR_IMG ?= ${IMG_PREFIX}/${TARGETALLOCATOR_IMG_REPO}:$(addprefix v,$
 OPERATOROPAMPBRIDGE_IMG_REPO ?= operator-opamp-bridge
 OPERATOROPAMPBRIDGE_IMG ?= ${IMG_PREFIX}/${OPERATOROPAMPBRIDGE_IMG_REPO}:$(addprefix v,${VERSION})
 
+TELEMETRYADVISOR_IMG_REPO ?= telemetry-advisor
+TELEMETRYADVISOR_IMG ?= ${IMG_PREFIX}/${TELEMETRYADVISOR_IMG_REPO}:$(addprefix v,${VERSION})
+
 # E2E test app images (tests/test-e2e-apps). Their manifests reference the images
 # published from main (ghcr.io/open-telemetry/opentelemetry-operator/e2e-test-app-*:main),
 # so the prefix is fixed and independent of IMG_PREFIX. Building locally tags images
@@ -277,6 +280,11 @@ must-gather:
 .PHONY: targetallocator
 targetallocator:
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(ARCH) go build -o cmd/otel-allocator/bin/targetallocator_${ARCH} -trimpath -ldflags "${COMMON_LDFLAGS}" ./cmd/otel-allocator
+
+# Build telemetry advisor binary
+.PHONY: telemetryadvisor
+telemetryadvisor:
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(ARCH) go build -o bin/telemetryadvisor_${ARCH} -trimpath -ldflags "${COMMON_LDFLAGS}" ./cmd/telemetry-advisor
 
 # Build opamp bridge binary
 .PHONY: operator-opamp-bridge
@@ -549,8 +557,16 @@ e2e-clusterobservability: chainsaw
 # --feature-gates=operator.telemetrypolicy.
 .PHONY: e2e-telemetrypolicy
 e2e-telemetrypolicy: chainsaw
-	kubectl apply -f config/crd/bases/opentelemetry.io_telemetrypolicies.yaml
+	@mkdir -p ./.testresults/e2e
 	$(CHAINSAW) test --test-dir ./tests/e2e-telemetrypolicy --report-name e2e-telemetrypolicy
+
+# End-to-end tests for TelemetryAdvisor. The operator must run with
+# --feature-gates=operator.telemetryadvisor, and with --telemetry-advisor-image set to an advisor
+# image that the cluster can pull.
+.PHONY: e2e-telemetryadvisor
+e2e-telemetryadvisor: chainsaw
+	@mkdir -p ./.testresults/e2e
+	$(CHAINSAW) test --test-dir ./tests/e2e-telemetryadvisor --report-name e2e-telemetryadvisor
 
 # end-to-end-test for testing automatic RBAC creation
 .PHONY: e2e-automatic-rbac
@@ -765,6 +781,11 @@ container-push:
 container-target-allocator-push:
 	docker push ${TARGETALLOCATOR_IMG}
 
+# Push telemetry advisor container image
+.PHONY: container-telemetry-advisor-push
+container-telemetry-advisor-push:
+	docker push ${TELEMETRYADVISOR_IMG}
+
 # Push operator OpAMP bridge container image
 .PHONY: container-operator-opamp-bridge-push
 container-operator-opamp-bridge-push:
@@ -775,6 +796,13 @@ container-operator-opamp-bridge-push:
 container-target-allocator: GOOS = linux
 container-target-allocator: targetallocator
 	docker build --load -t ${TARGETALLOCATOR_IMG} cmd/otel-allocator
+
+# Build telemetry advisor container image. The binary is built into the repository's bin
+# directory, so the build context is the repository root.
+.PHONY: container-telemetry-advisor
+container-telemetry-advisor: GOOS = linux
+container-telemetry-advisor: telemetryadvisor
+	docker build --load -t ${TELEMETRYADVISOR_IMG} -f cmd/telemetry-advisor/Dockerfile .
 
 # Build operator OpAMP bridge container image
 .PHONY: container-operator-opamp-bridge

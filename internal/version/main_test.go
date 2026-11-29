@@ -39,6 +39,20 @@ func TestTargetAllocatorVersionFromBuild(t *testing.T) {
 	assert.Contains(t, Get().String(), targetAllocator)
 }
 
+func TestTelemetryAdvisorFallbackVersion(t *testing.T) {
+	assert.Equal(t, "0.0.0", TelemetryAdvisor())
+}
+
+func TestTelemetryAdvisorVersionFromBuild(t *testing.T) {
+	// prepare
+	version = "0.0.2" // set during the build
+	defer func() {
+		version = ""
+	}()
+
+	assert.Equal(t, version, TelemetryAdvisor())
+}
+
 func TestAutoInstrumentationJavaFallbackVersion(t *testing.T) {
 	assert.Equal(t, "0.0.0", AutoInstrumentationJava())
 }

@@ -36,6 +36,12 @@ rules:
   - watch
 - apiGroups:
   - ""
+  resources:
+  - services/proxy
+  verbs:
+  - get
+- apiGroups:
+  - ""
   - events.k8s.io
   resources:
   - events
@@ -181,6 +187,7 @@ rules:
   - clusterobservabilities/finalizers
   - opampbridges/finalizers
   - targetallocators/finalizers
+  - telemetryadvisors/finalizers
   verbs:
   - update
 - apiGroups:
@@ -192,6 +199,7 @@ rules:
   - opentelemetrycollectors/finalizers
   - opentelemetrycollectors/status
   - targetallocators/status
+  - telemetryadvisors/status
   - telemetrypolicies/status
   verbs:
   - get
@@ -207,6 +215,20 @@ rules:
   - list
   - watch
 - apiGroups:
+  - opentelemetry.io
+  resources:
+  - telemetryrecommendations
+  - telemetryrecommendations/status
+  verbs:
+  - create
+  - delete
+  - deletecollection
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - operators.coreos.com
   resources:
   - clusterserviceversions
@@ -220,6 +242,19 @@ rules:
   - policy
   resources:
   - poddisruptionbudgets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  - roles
   verbs:
   - create
   - delete

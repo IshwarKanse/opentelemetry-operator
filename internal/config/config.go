@@ -45,6 +45,9 @@ type Config struct {
 	TargetAllocatorImage string `yaml:"targetallocator-image"`
 	// OperatorOpAMPBridgeImage represents the flag to override the OpAMPBridge container image.
 	OperatorOpAMPBridgeImage string `yaml:"operatoropampbridge-image"`
+	// TelemetryAdvisorImage is the default container image of the telemetry advisor, used when a
+	// TelemetryAdvisor does not set spec.image.
+	TelemetryAdvisorImage string `yaml:"telemetryadvisor-image"`
 	// AutoInstrumentationPythonImage is the OpenTelemetry Python auto-instrumentation container image.
 	AutoInstrumentationPythonImage string `yaml:"auto-instrumentation-python-image"`
 	// AutoInstrumentationRubyImage is the OpenTelemetry Ruby auto-instrumentation container image.
@@ -207,6 +210,7 @@ func New() Config {
 		EnableJavaAutoInstrumentation:       true,
 		TargetAllocatorImage:                fmt.Sprintf("ghcr.io/open-telemetry/opentelemetry-operator/target-allocator:%s", v.TargetAllocator),
 		OperatorOpAMPBridgeImage:            fmt.Sprintf("ghcr.io/open-telemetry/opentelemetry-operator/operator-opamp-bridge:%s", v.OperatorOpAMPBridge),
+		TelemetryAdvisorImage:               fmt.Sprintf("ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor:%s", version.TelemetryAdvisor()),
 		TargetAllocatorConfigMapEntry:       defaultTargetAllocatorConfigMapEntry,
 		OperatorOpAMPBridgeConfigMapEntry:   defaultOperatorOpAMPBridgeConfigMapEntry,
 		OpenShiftRoutesAvailability:         openshift.RoutesNotAvailable,

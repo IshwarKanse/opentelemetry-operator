@@ -249,6 +249,26 @@ func runOperator(cfg config.Config, configFile string, opts zap.Options, feature
 		}
 	}
 
+	switch {
+	case !featuregate.EnableTelemetryAdvisor.IsEnabled():
+		setupLog.Info("TelemetryAdvisor feature is disabled")
+	case result.Config.CollectorAvailability != collector.Available:
+		// The TelemetryAdvisor reconciler watches collectors, so it needs their CRDs.
+		setupLog.Info("TelemetryAdvisor feature is enabled, but the OpenTelemetryCollector CRDs are not available; not starting the TelemetryAdvisor controller")
+	default:
+		setupLog.Info("TelemetryAdvisor feature is enabled")
+		err := controllers.NewTelemetryAdvisorReconciler(
+			mgr.GetClient(),
+			mgr.GetScheme(),
+			result.Config,
+			ctrl.Log.WithName("controllers").WithName("TelemetryAdvisor"),
+		).SetupWithManager(mgr)
+		if err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "TelemetryAdvisor")
+			os.Exit(1)
+		}
+	}
+
 	// Setup pod-webhook replica controller to maintain desired replica count.
 	// On OpenShift with OLM, this ensures replicas survive upgrades (OLM resets to CSV default).
 	if result.Config.OpenShiftRoutesAvailability == openshift.RoutesAvailable {

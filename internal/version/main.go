@@ -120,6 +120,18 @@ func OperatorOpAMPBridge() string {
 	return "0.0.0"
 }
 
+// TelemetryAdvisor returns the default telemetry advisor version: the operator's version, as the
+// advisor is built and released with the operator.
+func TelemetryAdvisor() string {
+	if version != "" {
+		// this should always be set, as it's specified during the build
+		return version
+	}
+
+	// fallback value, useful for tests
+	return "0.0.0"
+}
+
 func AutoInstrumentationJava() string {
 	if autoInstrumentationJava != "" {
 		return autoInstrumentationJava

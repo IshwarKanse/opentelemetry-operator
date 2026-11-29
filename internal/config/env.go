@@ -24,6 +24,9 @@ func ApplyEnvVars(cfg *Config) {
 	if v, ok := os.LookupEnv("RELATED_IMAGE_OPERATOR_OPAMP_BRIDGE"); ok {
 		cfg.OperatorOpAMPBridgeImage = v
 	}
+	if v, ok := os.LookupEnv("RELATED_IMAGE_TELEMETRY_ADVISOR"); ok {
+		cfg.TelemetryAdvisorImage = v
+	}
 	if v, ok := os.LookupEnv("RELATED_IMAGE_AUTO_INSTRUMENTATION_JAVA"); ok {
 		cfg.AutoInstrumentationJavaImage = v
 	}

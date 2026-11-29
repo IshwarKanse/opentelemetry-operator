@@ -67,6 +67,7 @@ func TestToStringMap(t *testing.T) {
 		"target-allocator-availability":           "0",
 		"target-allocator-configmap-entry":        "",
 		"targetallocator-image":                   "",
+		"telemetryadvisor-image":                  "",
 		"watch-namespace":                         "",
 		"webhook-port":                            "0",
 		"enable-webhooks":                         "false",
@@ -125,8 +126,10 @@ func TestApply(t *testing.T) {
 
 func TestApplyEnvVars(t *testing.T) {
 	t.Setenv("RELATED_IMAGE_CLUSTER_OBSERVABILITY_COLLECTOR", "custom-clusterobservability-collector:1.0")
+	t.Setenv("RELATED_IMAGE_TELEMETRY_ADVISOR", "custom-telemetry-advisor:1.0")
 	cfg := New()
 	err := cfg.Apply("")
 	require.NoError(t, err)
 	assert.Equal(t, "custom-clusterobservability-collector:1.0", cfg.ClusterObservabilityCollectorImage)
+	assert.Equal(t, "custom-telemetry-advisor:1.0", cfg.TelemetryAdvisorImage)
 }

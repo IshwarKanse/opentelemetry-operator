@@ -1,5 +1,6 @@
 targetallocator-image: ghcr.io/open-telemetry/opentelemetry-operator/target-allocator:0.0.0
 operatoropampbridge-image: ghcr.io/open-telemetry/opentelemetry-operator/operator-opamp-bridge:0.0.0
+telemetryadvisor-image: ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor:0.0.0
 auto-instrumentation-php-image: ghcr.io/opentelemetry-php/autoinstrumentation-php:0.0.0
 auto-instrumentation-python-image: ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-python:0.0.0
 auto-instrumentation-ruby-image: ghcr.io/open-telemetry/opentelemetry-ruby-instrumentation/autoinstrumentation-ruby:0.0.0

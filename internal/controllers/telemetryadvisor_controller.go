@@ -1,0 +1,310 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package controllers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
+	"github.com/open-telemetry/opentelemetry-operator/internal/config"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/telemetryadvisor"
+	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
+	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
+)
+
+const telemetryAdvisorOwnerKind = "TelemetryAdvisor"
+
+// Condition type and reasons of the TelemetryAdvisor status.
+const (
+	// telemetryAdvisorConditionReady is True when the advisor's Deployment is available.
+	telemetryAdvisorConditionReady = "Ready"
+
+	// telemetryAdvisorReasonDeploymentAvailable means that the advisor's Deployment is available.
+	telemetryAdvisorReasonDeploymentAvailable = "DeploymentAvailable"
+	// telemetryAdvisorReasonDeploymentUnavailable means that the advisor's Deployment does not
+	// exist yet or is not available.
+	telemetryAdvisorReasonDeploymentUnavailable = "DeploymentUnavailable"
+	// telemetryAdvisorReasonReconcileFailed means that the operator failed to create or update the
+	// advisor's workload.
+	telemetryAdvisorReasonReconcileFailed = "ReconcileFailed"
+)
+
+// TelemetryAdvisorReconciler runs the workload of each TelemetryAdvisor and keeps the membership
+// of its status.collectors: the collectors it selects and, for each, whether another advisor
+// selects it too. The advisor workload writes the other fields of each entry.
+type TelemetryAdvisorReconciler struct {
+	client.Client
+	scheme *runtime.Scheme
+	log    logr.Logger
+	config config.Config
+}
+
+// NewTelemetryAdvisorReconciler creates a new reconciler for TelemetryAdvisor objects.
+func NewTelemetryAdvisorReconciler(c client.Client, scheme *runtime.Scheme, cfg config.Config, log logr.Logger) *TelemetryAdvisorReconciler {
+	return &TelemetryAdvisorReconciler{
+		Client: c,
+		scheme: scheme,
+		log:    log,
+		config: cfg,
+	}
+}
+
+// The operator needs every permission of the advisor's Role (see
+// internal/manifests/telemetryadvisor/role.go) to create that Role and bind it.
+// +kubebuilder:rbac:groups=opentelemetry.io,resources=telemetryadvisors,verbs=get;list;watch
+// +kubebuilder:rbac:groups=opentelemetry.io,resources=telemetryadvisors/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=opentelemetry.io,resources=telemetryadvisors/finalizers,verbs=update
+// +kubebuilder:rbac:groups=opentelemetry.io,resources=opentelemetrycollectors;telemetrypolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=opentelemetry.io,resources=telemetryrecommendations;telemetryrecommendations/status,verbs=create;delete;deletecollection;get;list;patch;update;watch
+// +kubebuilder:rbac:groups="",resources=services/proxy,verbs=get
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups="",resources=serviceaccounts;services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
+
+// Reconcile creates or updates the workload of a TelemetryAdvisor and writes its status: the
+// collectors it selects and the Ready condition.
+func (r *TelemetryAdvisorReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := r.log.WithValues("telemetryadvisor", req.NamespacedName)
+
+	var advisor v1alpha1.TelemetryAdvisor
+	if err := r.Get(ctx, req.NamespacedName, &advisor); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.Error(err, "unable to fetch TelemetryAdvisor")
+		}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if advisor.DeletionTimestamp != nil {
+		return ctrl.Result{}, nil
+	}
+
+	applyErr := r.applyWorkload(ctx, log, &advisor)
+
+	members, err := r.collectorMembers(ctx, advisor)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(applyErr, err)
+	}
+	deployment := &appsv1.Deployment{}
+	key := client.ObjectKey{Namespace: advisor.Namespace, Name: naming.TelemetryAdvisor(advisor.Name)}
+	if err = r.Get(ctx, key, deployment); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, errors.Join(applyErr, err)
+		}
+		deployment = nil
+	}
+	ready := advisorReadyCondition(deployment, applyErr)
+	if err = r.updateStatus(ctx, client.ObjectKeyFromObject(&advisor), members, ready); err != nil {
+		return ctrl.Result{}, errors.Join(applyErr, fmt.Errorf("failed to update the TelemetryAdvisor status: %w", err))
+	}
+	return ctrl.Result{}, applyErr
+}
+
+// applyWorkload creates or updates the objects of the advisor's workload, and deletes those it
+// owns that are no longer wanted.
+func (r *TelemetryAdvisorReconciler) applyWorkload(ctx context.Context, log logr.Logger, advisor *v1alpha1.TelemetryAdvisor) error {
+	params := manifests.Params{
+		Client:           r.Client,
+		Scheme:           r.scheme,
+		Log:              log,
+		Config:           r.config,
+		TelemetryAdvisor: advisor,
+	}
+	desired, err := telemetryadvisor.Build(params)
+	if err != nil {
+		return err
+	}
+	owned, err := findOwnedObjects(ctx, r.Client, telemetryAdvisorOwnerKind, r.GetOwnedResourceTypes(), advisor.Namespace, advisor.Name)
+	if err != nil {
+		return err
+	}
+	return reconcileDesiredObjects(ctx, r.Client, log, advisor, r.scheme, desired, owned)
+}
+
+// collectorMembers returns the entries of status.collectors that the operator owns for advisor:
+// one per collector in its namespace that it selects, with name and conflict set.
+func (r *TelemetryAdvisorReconciler) collectorMembers(ctx context.Context, advisor v1alpha1.TelemetryAdvisor) ([]v1alpha1.AdvisorCollectorStatus, error) {
+	collectors := &v1beta1.OpenTelemetryCollectorList{}
+	if err := r.List(ctx, collectors, client.InNamespace(advisor.Namespace)); err != nil {
+		return nil, fmt.Errorf("failed to list collectors: %w", err)
+	}
+	advisors := &v1alpha1.TelemetryAdvisorList{}
+	if err := r.List(ctx, advisors, client.InNamespace(advisor.Namespace)); err != nil {
+		return nil, fmt.Errorf("failed to list telemetry advisors: %w", err)
+	}
+	return advisorCollectorMembers(advisor, advisors.Items, collectors.Items), nil
+}
+
+// advisorCollectorMembers returns, sorted by name, an entry for each collector that advisor
+// selects, leaving out collectors being deleted. When other advisors select a collector too,
+// its entry's conflict lists their names, sorted and joined with ",". Such a collector is
+// tapped by none of them (telemetrypolicy.AdvisorFor).
+func advisorCollectorMembers(advisor v1alpha1.TelemetryAdvisor, advisors []v1alpha1.TelemetryAdvisor, collectors []v1beta1.OpenTelemetryCollector) []v1alpha1.AdvisorCollectorStatus {
+	var members []v1alpha1.AdvisorCollectorStatus
+	for _, col := range collectors {
+		if col.DeletionTimestamp != nil || !telemetrypolicy.AdvisorSelects(advisor, col) {
+			continue
+		}
+		member := v1alpha1.AdvisorCollectorStatus{Name: col.Name}
+		if _, conflict := telemetrypolicy.AdvisorFor(advisors, col); conflict != "" {
+			others := slices.DeleteFunc(strings.Split(conflict, ","), func(name string) bool {
+				return name == advisor.Name
+			})
+			member.Conflict = strings.Join(others, ",")
+		}
+		members = append(members, member)
+	}
+	slices.SortFunc(members, func(a, b v1alpha1.AdvisorCollectorStatus) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return members
+}
+
+// mergeAdvisorCollectors returns the new status.collectors: the entries of members, in order,
+// each with the fields the advisor workload writes (findings, recordsSampled, lastAnalysis) kept
+// from the existing entry of the same name. Existing entries that are not members are dropped.
+func mergeAdvisorCollectors(existing, members []v1alpha1.AdvisorCollectorStatus) []v1alpha1.AdvisorCollectorStatus {
+	if len(members) == 0 {
+		return nil
+	}
+	merged := make([]v1alpha1.AdvisorCollectorStatus, 0, len(members))
+	for _, member := range members {
+		entry := member
+		if i := slices.IndexFunc(existing, func(e v1alpha1.AdvisorCollectorStatus) bool { return e.Name == member.Name }); i >= 0 {
+			entry = *existing[i].DeepCopy()
+			entry.Conflict = member.Conflict
+		}
+		merged = append(merged, entry)
+	}
+	return merged
+}
+
+// advisorReadyCondition returns the Ready condition of an advisor whose workload was applied with
+// applyErr and whose Deployment is deployment (nil when it does not exist).
+func advisorReadyCondition(deployment *appsv1.Deployment, applyErr error) metav1.Condition {
+	condition := metav1.Condition{Type: telemetryAdvisorConditionReady, Status: metav1.ConditionFalse}
+	switch {
+	case applyErr != nil:
+		condition.Reason = telemetryAdvisorReasonReconcileFailed
+		condition.Message = fmt.Sprintf("failed to create or update the advisor's workload: %s", applyErr)
+	case deployment != nil && deploymentAvailable(deployment):
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = telemetryAdvisorReasonDeploymentAvailable
+		condition.Message = "the advisor's Deployment is available"
+	default:
+		condition.Reason = telemetryAdvisorReasonDeploymentUnavailable
+		condition.Message = "the advisor's Deployment is not available yet"
+	}
+	return condition
+}
+
+// deploymentAvailable reports whether deployment has the Available condition with status True.
+func deploymentAvailable(deployment *appsv1.Deployment) bool {
+	for _, condition := range deployment.Status.Conditions {
+		if condition.Type == appsv1.DeploymentAvailable {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// updateStatus writes members and the ready condition into the status of the advisor named by
+// key. It reads the advisor again on each attempt, so that the fields the advisor workload writes
+// come from the latest version, and writes nothing when the status is unchanged.
+func (r *TelemetryAdvisorReconciler) updateStatus(ctx context.Context, key client.ObjectKey, members []v1alpha1.AdvisorCollectorStatus, ready metav1.Condition) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		advisor := &v1alpha1.TelemetryAdvisor{}
+		if err := r.Get(ctx, key, advisor); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		status := advisor.Status.DeepCopy()
+		status.Collectors = mergeAdvisorCollectors(advisor.Status.Collectors, members)
+		condition := ready
+		condition.ObservedGeneration = advisor.Generation
+		meta.SetStatusCondition(&status.Conditions, condition)
+		if apiequality.Semantic.DeepEqual(advisor.Status, *status) {
+			return nil
+		}
+		advisor.Status = *status
+		return r.Status().Update(ctx, advisor)
+	})
+}
+
+// SetupWithManager tells the manager what our controller is interested in.
+func (r *TelemetryAdvisorReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := r.SetupCaches(mgr); err != nil {
+		return err
+	}
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
+		For(&v1alpha1.TelemetryAdvisor{})
+	ownAll(ctrlBuilder, r.GetOwnedResourceTypes())
+	// The membership of every advisor in a namespace depends on the collectors there: a collector
+	// that is created, relabelled or deleted may join or leave an advisor.
+	ctrlBuilder.Watches(
+		&v1beta1.OpenTelemetryCollector{},
+		handler.EnqueueRequestsFromMapFunc(r.advisorsInNamespace),
+	)
+	// An advisor's conflicts depend on the other advisors in its namespace: one that is created,
+	// deleted or whose selector changes may start or stop selecting the same collectors. Status
+	// writes do not change what an advisor selects.
+	ctrlBuilder.Watches(
+		&v1alpha1.TelemetryAdvisor{},
+		handler.EnqueueRequestsFromMapFunc(r.advisorsInNamespace),
+		builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+	)
+	return ctrlBuilder.Complete(r)
+}
+
+// SetupCaches indexes the objects of the advisors' workloads by the advisor that owns them.
+func (r *TelemetryAdvisorReconciler) SetupCaches(cluster cluster.Cluster) error {
+	return indexOwnedResources(context.Background(), cluster, telemetryAdvisorOwnerKind, r.GetOwnedResourceTypes())
+}
+
+// GetOwnedResourceTypes returns the types of the objects of an advisor's workload.
+func (*TelemetryAdvisorReconciler) GetOwnedResourceTypes() []client.Object {
+	return []client.Object{
+		&appsv1.Deployment{},
+		&corev1.Service{},
+		&corev1.ServiceAccount{},
+		&rbacv1.Role{},
+		&rbacv1.RoleBinding{},
+	}
+}
+
+// advisorsInNamespace returns a request for every TelemetryAdvisor in the namespace of obj.
+func (r *TelemetryAdvisorReconciler) advisorsInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
+	advisors := &v1alpha1.TelemetryAdvisorList{}
+	if err := r.List(ctx, advisors, client.InNamespace(obj.GetNamespace())); err != nil {
+		r.log.Error(err, "failed to list telemetry advisors", "namespace", obj.GetNamespace())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(advisors.Items))
+	for _, advisor := range advisors.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&advisor)})
+	}
+	return requests
+}
