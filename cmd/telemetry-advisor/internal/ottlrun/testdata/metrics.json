@@ -1,0 +1,42 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {},
+      "scopeMetrics": [
+        {
+          "scope": {"name": "checkout-instrumentation"},
+          "metrics": [
+            {
+              "name": "queue.depth",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000000000000000",
+                    "asInt": "5",
+                    "attributes": [
+                      {"key": "env", "value": {"stringValue": "prod"}}
+                    ]
+                  },
+                  {
+                    "timeUnixNano": "1700000000010000000",
+                    "asInt": "10",
+                    "attributes": [
+                      {"key": "env", "value": {"stringValue": "dev"}}
+                    ]
+                  },
+                  {
+                    "timeUnixNano": "1700000000020000000",
+                    "asInt": "15",
+                    "attributes": [
+                      {"key": "env", "value": {"stringValue": "dev"}}
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

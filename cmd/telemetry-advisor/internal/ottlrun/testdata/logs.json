@@ -1,0 +1,35 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {},
+      "scopeLogs": [
+        {
+          "scope": {"name": "checkout-instrumentation"},
+          "logRecords": [
+            {
+              "timeUnixNano": "1700000000000000000",
+              "body": {"stringValue": "service started"},
+              "attributes": [
+                {"key": "level", "value": {"stringValue": "info"}}
+              ]
+            },
+            {
+              "timeUnixNano": "1700000000010000000",
+              "body": {"stringValue": "cache miss for key abc"},
+              "attributes": [
+                {"key": "level", "value": {"stringValue": "debug"}}
+              ]
+            },
+            {
+              "timeUnixNano": "1700000000020000000",
+              "body": {"stringValue": "payment charge failed"},
+              "attributes": [
+                {"key": "level", "value": {"stringValue": "error"}}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
