@@ -158,6 +158,17 @@ func TestRender(t *testing.T) {
 			),
 		},
 		{
+			name: "log transform conditioned on a scope attribute",
+			spec: v1alpha1.PolicySpec{Log: &v1alpha1.LogTarget{
+				Match:     []v1alpha1.Matcher{{ScopeAttribute: "otel.library", Exact: new("logback")}},
+				Transform: &v1alpha1.LogTransform{Remove: []v1alpha1.FieldRef{{LogAttribute: "kubernetes.annotations"}}},
+			}},
+			want: logTransform(
+				`scope.attributes["otel.library"] == "logback"`,
+				`delete_key(log.attributes, "kubernetes.annotations")`,
+			),
+		},
+		{
 			name: "log keep none with a transform renders the filter only",
 			spec: v1alpha1.PolicySpec{Log: &v1alpha1.LogTarget{
 				Match:     []v1alpha1.Matcher{ingressNamespace},
@@ -234,7 +245,12 @@ func TestRender_Conditions(t *testing.T) {
 		{
 			name: "exists",
 			spec: logDrop(v1alpha1.Matcher{ScopeAttribute: "library.kind", Exists: new(true)}),
-			want: `instrumentation_scope.attributes["library.kind"] != nil`,
+			want: `scope.attributes["library.kind"] != nil`,
+		},
+		{
+			name: "exists on the body",
+			spec: logDrop(v1alpha1.Matcher{LogField: "body", Exists: new(true)}),
+			want: `log.body != nil`,
 		},
 		{
 			name: "negated exists",
@@ -263,7 +279,7 @@ func TestRender_Conditions(t *testing.T) {
 				v1alpha1.Matcher{ResourceAttribute: "service.name", Exact: new("checkout")},
 				v1alpha1.Matcher{ScopeAttribute: "otel.library", Exists: new(true)},
 			),
-			want:   `resource.attributes["service.name"] == "checkout" and instrumentation_scope.attributes["otel.library"] != nil`,
+			want:   `resource.attributes["service.name"] == "checkout" and scope.attributes["otel.library"] != nil`,
 			signal: SignalTraces,
 		},
 	}
@@ -389,6 +405,16 @@ func TestRender_Rejects(t *testing.T) {
 		{
 			name:    "exists false",
 			spec:    logDrop(v1alpha1.Matcher{LogAttribute: "a", Exists: new(false)}),
+			wantErr: ErrUnsupported,
+		},
+		{
+			name:    "exists on severity_text, which is always set",
+			spec:    logDrop(v1alpha1.Matcher{LogField: "severity_text", Exists: new(true)}),
+			wantErr: ErrUnsupported,
+		},
+		{
+			name:    "exists on the span name, which is always set",
+			spec:    traceDrop(v1alpha1.Matcher{TraceField: "name", Exists: new(true)}),
 			wantErr: ErrUnsupported,
 		},
 		{

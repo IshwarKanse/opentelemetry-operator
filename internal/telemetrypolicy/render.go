@@ -48,6 +48,10 @@ var (
 	traceFields = map[string]string{"name": "span.name"}
 )
 
+// alwaysSet holds the field paths that always have a string value, so exists would match
+// every record.
+var alwaysSet = map[string]bool{"log.severity_text": true, "span.name": true}
+
 var ottlEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 // Render renders a policy into the configuration of one filter or transform processor.
@@ -203,7 +207,9 @@ func matcherPath(m *v1alpha1.Matcher, signal Signal) (string, error) {
 		{name: "logField", value: m.LogField, signal: SignalLogs, fields: logFields},
 		{name: "logAttribute", value: m.LogAttribute, signal: SignalLogs, prefix: "log.attributes"},
 		{name: "resourceAttribute", value: m.ResourceAttribute, prefix: "resource.attributes"},
-		{name: "scopeAttribute", value: m.ScopeAttribute, prefix: "instrumentation_scope.attributes"},
+		// The filter processor infers the context from the path and knows "scope", not the
+		// legacy "instrumentation_scope".
+		{name: "scopeAttribute", value: m.ScopeAttribute, prefix: "scope.attributes"},
 		{name: "traceField", value: m.TraceField, signal: SignalTraces, fields: traceFields},
 		{name: "spanAttribute", value: m.SpanAttribute, signal: SignalTraces, prefix: "span.attributes"},
 	}
@@ -249,6 +255,9 @@ func matcherExpression(m *v1alpha1.Matcher, path string) (string, error) {
 	case m.Exists != nil:
 		if !*m.Exists {
 			return "", fmt.Errorf("%w: exists: false; use exists: true with negate", ErrUnsupported)
+		}
+		if alwaysSet[path] {
+			return "", fmt.Errorf("%w: exists on %s, which is always set", ErrUnsupported, path)
 		}
 		return path + " != nil", nil
 	case m.Exact != nil:
