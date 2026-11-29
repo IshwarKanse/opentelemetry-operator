@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -78,6 +79,7 @@ func advisorMain(args []string) int {
 		// Only whether a key file was given: the advisor never logs the key.
 		"modelKeyFile", opts.modelKeyFile != "",
 	)
+	applyMemoryLimit(logger, os.Getenv, cgroupMemoryFiles, debug.SetMemoryLimit)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
