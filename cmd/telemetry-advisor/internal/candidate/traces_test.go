@@ -31,8 +31,8 @@ func traceProbeFinding() analyze.Finding {
 }
 
 func TestPolicy_Trace(t *testing.T) {
-	// Protection rules that would add log exclusions: a trace policy carries none.
-	r := rules(t, v1alpha1.AdvisorProtect{LogTypes: []string{"audit"}, Namespaces: []string{"payments"}})
+	// A trace policy carries no log exclusions, only one per protected namespace.
+	r := rules(t, v1alpha1.AdvisorProtect{LogTypes: []string{"audit"}, Namespaces: []string{"payments", "openshift-etcd"}})
 	f := traceProbeFinding()
 
 	p := Policy(f, "gw", "observability", r)
@@ -49,7 +49,12 @@ func TestPolicy_Trace(t *testing.T) {
 	assert.Equal(t, f.Title, policy.Name)
 	assert.Nil(t, policy.Log)
 	require.NotNil(t, policy.Trace)
-	assert.Equal(t, f.Match, policy.Trace.Match)
+	assert.Equal(t, []v1alpha1.Matcher{
+		{ResourceAttribute: "service.name", Exact: new("checkout")},
+		{SpanAttribute: "http.route", Exact: new("/healthz")},
+		{ResourceAttribute: "k8s.namespace.name", Exact: new("payments"), Negate: true},
+		{ResourceAttribute: "k8s.namespace.name", Exact: new("openshift-etcd"), Negate: true},
+	}, policy.Trace.Match)
 	require.NotNil(t, policy.Trace.Keep)
 	assert.Equal(t, int32(0), policy.Trace.Keep.Percentage)
 }
@@ -65,15 +70,24 @@ func TestPolicy_TraceDoesNotShareTheFindingsMatchers(t *testing.T) {
 	assert.False(t, f.Match[1].Negate)
 }
 
+func TestPolicy_TraceWithoutProtectedNamespaces(t *testing.T) {
+	f := traceProbeFinding()
+
+	p := Policy(f, "gw", "observability", rules(t, v1alpha1.AdvisorProtect{}))
+
+	assert.Equal(t, f.Match, p.Spec.Policy.Trace.Match)
+}
+
 func TestManifest_Trace(t *testing.T) {
 	v := newCRDValidator(t)
-	p := Policy(traceProbeFinding(), "gw", "observability", rules(t, v1alpha1.AdvisorProtect{}))
+	p := Policy(traceProbeFinding(), "gw", "observability", rules(t, v1alpha1.AdvisorProtect{Namespaces: []string{"payments"}}))
 
 	manifest, err := Manifest(p, "advisor-abcdef012345")
 	require.NoError(t, err)
 	t.Logf("manifest:\n%s", manifest)
 
 	assert.Contains(t, manifest, "percentage: 0")
+	assert.Contains(t, manifest, "negate: true")
 	assert.NotContains(t, manifest, "log:")
 	assert.Empty(t, v.validate(t, manifest), manifest)
 

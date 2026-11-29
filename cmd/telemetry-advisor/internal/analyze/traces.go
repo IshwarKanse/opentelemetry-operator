@@ -40,6 +40,10 @@ const (
 // probePaths are the routes of health probes.
 var probePaths = []string{"/healthz", "/readyz", "/livez"}
 
+// listedPaths are the routes that a trace finding may match: those of health probes and of
+// metrics scrapes.
+var listedPaths = append(slices.Clone(probePaths), metricsPath)
+
 // traceKey identifies a trace finding: a service, the span attribute that holds the route, and the
 // route.
 type traceKey struct {
@@ -65,9 +69,10 @@ type sampledTrace struct {
 	id pcommon.TraceID
 	// candidate is false once a span of the trace is not a probe or scrape span of the trace's key.
 	candidate bool
-	// noRoute is true when a span is a probe or scrape by its user agent but has no route.
-	noRoute bool
-	key     traceKey
+	// userAgentOnly is true when a span is a probe or scrape by its user agent alone: neither its
+	// http.route nor its url.path is a listed path.
+	userAgentOnly bool
+	key           traceKey
 	// parents are the parent span IDs of the trace's spans that have one.
 	parents []pcommon.SpanID
 	spans   int
@@ -78,24 +83,26 @@ type sampledTrace struct {
 	samples     []string
 }
 
-// add adds a span of the trace, of a resource whose service.name is service.
-func (tr *sampledTrace) add(service string, span ptrace.Span, size int64, r protect.Rules) {
+// add adds a span of the trace, of a resource whose service.name is service and whose namespace
+// is protected or not.
+func (tr *sampledTrace) add(service string, protectedNamespace bool, span ptrace.Span, size int64, r protect.Rules) {
 	if !tr.candidate {
 		return
 	}
 	attrs := span.Attributes()
-	qualifies, scrape := probeOrScrape(attrs)
-	routeKey, route := spanRoute(attrs)
+	routeKey, route := listedRoute(attrs)
 	switch {
 	case r.TracesWithErrors && span.Status().Code() == ptrace.StatusCodeError,
-		!qualifies,
+		protectedNamespace,
 		service == "":
 		tr.candidate = false
 		return
 	case routeKey == "":
-		tr.candidate, tr.noRoute = false, true
+		tr.candidate = false
+		tr.userAgentOnly = probeUserAgentOf(attrs)
 		return
 	}
+	scrape := route == metricsPath || strings.HasPrefix(stringAttribute(attrs.Get(userAgentAttribute)), scrapeUserAgent)
 	key := traceKey{service: service, routeKey: routeKey, route: route}
 	if tr.spans == 0 {
 		tr.key = key
@@ -128,14 +135,16 @@ type traceFinding struct {
 // metrics scrapes that the advisor could recommend dropping, whole traces at a time.
 //
 // It groups the spans by trace ID across the whole sample. A trace is a candidate when all its
-// spans are of resources with the same, non-empty service.name, and each span is a probe or a
-// scrape: its http.route or url.path is /healthz, /readyz, /livez or /metrics, or its
-// user_agent.original starts with "kube-probe" or "Prometheus". Its spans must also share one
-// route: that of http.route when a span has it, else of url.path, so that the finding's matchers
-// select every span of the trace. A trace with a span of status ERROR is not a candidate when
-// r.TracesWithErrors is set, nor is a trace with a span whose parent is not in the sample, which
-// was partly evicted or partly sampled. A probe that has neither route attribute is no finding,
-// as no matcher could select it.
+// spans are of resources with the same, non-empty service.name and none of them is in a protected
+// namespace (r.Namespaces), and each span is on a listed path: its http.route or url.path is
+// /healthz, /readyz, /livez or /metrics. The span's route is that listed value, on http.route
+// when both attributes have one, and all the spans of the trace must share one route on one
+// attribute, so that the finding's matchers select every span of the trace and only spans on a
+// listed path. A trace with a span of status ERROR is not a candidate when r.TracesWithErrors is
+// set, nor is a trace with a span whose parent is not in the sample, which was partly evicted or
+// partly sampled. A probe or scrape known only by its user agent (starting with "kube-probe" or
+// "Prometheus"), on a route outside the list, is no finding: a matcher on its route would select
+// every request to that route.
 //
 // It makes a finding of the candidate traces of each service and route that hold at least 1% of
 // the OTLP bytes of all of t. A span's size is that of an OTLP message that holds it alone: its
@@ -156,6 +165,7 @@ func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 	present := map[spanKey]struct{}{}
 	for _, rs := range t.ResourceSpans().All() {
 		service := stringAttribute(rs.Resource().Attributes().Get(serviceAttribute))
+		protectedNamespace := slices.Contains(r.Namespaces, stringAttribute(rs.Resource().Attributes().Get(protect.NamespaceAttribute)))
 		for _, ss := range rs.ScopeSpans().All() {
 			for _, span := range ss.Spans().All() {
 				size := sizer.size(span)
@@ -171,7 +181,7 @@ func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 					traces[id] = tr
 					order = append(order, tr)
 				}
-				tr.add(service, span, size, r)
+				tr.add(service, protectedNamespace, span, size, r)
 			}
 		}
 	}
@@ -180,10 +190,10 @@ func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 	}
 
 	groups := map[traceKey]*traceFinding{}
-	noRoute := 0
+	userAgentOnly := 0
 	for _, tr := range order {
-		if tr.noRoute {
-			noRoute++
+		if tr.userAgentOnly {
+			userAgentOnly++
 		}
 		if !tr.candidate || !tr.whole(present) {
 			continue
@@ -202,8 +212,8 @@ func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 			}
 		}
 	}
-	if noRoute > 0 {
-		logger.V(1).Info("skipped probe and scrape traces without an http.route or url.path span attribute", "traces", noRoute)
+	if userAgentOnly > 0 {
+		logger.V(1).Info("skipped probe and scrape traces known only by their user agent", "traces", userAgentOnly)
 	}
 
 	// Findings in the order of their keys, then a stable sort, so that findings of equal bytes
@@ -248,27 +258,23 @@ func (tr *sampledTrace) whole(present map[spanKey]struct{}) bool {
 	return true
 }
 
-// probeOrScrape reports whether a span with attrs is a health probe or a metrics scrape, and
-// whether it is a scrape: of /metrics or with a Prometheus user agent.
-func probeOrScrape(attrs pcommon.Map) (qualifies, scrape bool) {
-	route := stringAttribute(attrs.Get(routeAttribute))
-	path := stringAttribute(attrs.Get(pathAttribute))
-	userAgent := stringAttribute(attrs.Get(userAgentAttribute))
-	scrape = route == metricsPath || path == metricsPath || strings.HasPrefix(userAgent, scrapeUserAgent)
-	probe := slices.Contains(probePaths, route) || slices.Contains(probePaths, path) || strings.HasPrefix(userAgent, probeUserAgent)
-	return probe || scrape, scrape
-}
-
-// spanRoute returns the span attribute that holds the route of a span with attrs, and the route:
-// http.route when the span has it, else url.path, else nothing.
-func spanRoute(attrs pcommon.Map) (key, route string) {
-	if route := stringAttribute(attrs.Get(routeAttribute)); route != "" {
+// listedRoute returns the span attribute that holds a listed path of a span with attrs, and the
+// path: http.route when it is one of listedPaths, else url.path when it is, else nothing.
+func listedRoute(attrs pcommon.Map) (key, route string) {
+	if route := stringAttribute(attrs.Get(routeAttribute)); slices.Contains(listedPaths, route) {
 		return routeAttribute, route
 	}
-	if path := stringAttribute(attrs.Get(pathAttribute)); path != "" {
+	if path := stringAttribute(attrs.Get(pathAttribute)); slices.Contains(listedPaths, path) {
 		return pathAttribute, path
 	}
 	return "", ""
+}
+
+// probeUserAgentOf reports whether a span with attrs has the user agent of a kubelet probe or a
+// Prometheus scrape.
+func probeUserAgentOf(attrs pcommon.Map) bool {
+	userAgent := stringAttribute(attrs.Get(userAgentAttribute))
+	return strings.HasPrefix(userAgent, probeUserAgent) || strings.HasPrefix(userAgent, scrapeUserAgent)
 }
 
 // traceFingerprint returns the first 12 hex characters of the SHA-256 of "traces", the service,

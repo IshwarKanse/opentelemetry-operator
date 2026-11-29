@@ -28,12 +28,12 @@ import (
 // tspan is a span of a test sample. Its IDs are small numbers; a parent of 0 makes a root span.
 type tspan struct {
 	trace, id, parent uint64
-	// service and pod name the span's resource: spans with the same ones share a resource and a
-	// scope.
-	service, pod string
-	name         string
-	attrs        map[string]string
-	err          bool
+	// service, namespace and pod name the span's resource: spans with the same ones share a
+	// resource and a scope.
+	service, namespace, pod string
+	name                    string
+	attrs                   map[string]string
+	err                     bool
 }
 
 func traceIDOf(n uint64) pcommon.TraceID {
@@ -54,11 +54,14 @@ func buildSpans(spans ...tspan) ptrace.Traces {
 	traces := ptrace.NewTraces()
 	groups := map[string]ptrace.SpanSlice{}
 	for _, s := range spans {
-		key := s.service + "\x00" + s.pod
+		key := s.service + "\x00" + s.namespace + "\x00" + s.pod
 		slice, ok := groups[key]
 		if !ok {
 			rs := traces.ResourceSpans().AppendEmpty()
 			rs.Resource().Attributes().PutStr("service.name", s.service)
+			if s.namespace != "" {
+				rs.Resource().Attributes().PutStr("k8s.namespace.name", s.namespace)
+			}
 			if s.pod != "" {
 				rs.Resource().Attributes().PutStr("k8s.pod.name", s.pod)
 			}
@@ -468,5 +471,33 @@ func TestRun_Traces_KeptSpanWithAnUnsampledParentIsNoOrphan(t *testing.T) {
 	assert.Equal(t, int64(10), res.Dropped)
 	assert.Equal(t, int64(1), res.Kept)
 	assert.Equal(t, int64(0), res.OrphanedSpans)
+	assert.True(t, res.Accepted)
+}
+
+// TestRun_Traces_KeepsProtectedNamespaces replays the policy of a trace finding with a protected
+// namespace: the real filter processor keeps the probes of that namespace.
+func TestRun_Traces_KeepsProtectedNamespaces(t *testing.T) {
+	shop := probeTraces(100, 1)
+	payments := probeTraces(50, 1001)
+	for i := range shop {
+		shop[i].namespace = "shop"
+	}
+	for i := range payments {
+		payments[i].namespace = "payments"
+	}
+	traces := buildSpans(append(shop, payments...)...)
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{Namespaces: []string{"payments"}})
+	require.NoError(t, err)
+	findings := analyze.Traces(traces, rules)
+	require.Len(t, findings, 1)
+	require.Equal(t, 100, findings[0].Records)
+	policy := candidate.Policy(findings[0], "gw", "observability", rules)
+
+	res := Run(context.Background(), policy, intake.Sample{Traces: traces}, rules)
+
+	assert.Empty(t, res.Message)
+	assert.Equal(t, int64(150), res.RecordsIn)
+	assert.Equal(t, int64(100), res.Dropped)
+	assert.Equal(t, int64(50), res.Kept, "the protected namespace's probes are kept")
 	assert.True(t, res.Accepted)
 }

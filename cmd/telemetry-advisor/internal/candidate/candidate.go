@@ -33,11 +33,12 @@ const (
 // followed by the exclusions of the rules.
 //
 // For a trace finding, the policy drops the spans that the finding's matchers select (keep
-// percentage 0) and carries no exclusions: no matcher can tell the spans of a trace with an error
-// from the others, so the replay rejects a policy that would drop them.
+// percentage 0), except those of the protected namespaces. It carries no other exclusions: no
+// matcher can tell the spans of a trace with an error from the others, so the replay rejects a
+// policy that would drop them.
 func Policy(f analyze.Finding, collector, namespace string, r protect.Rules) v1alpha1.TelemetryPolicy {
 	if f.Signal == analyze.SignalTraces {
-		return tracePolicy(f, collector, namespace)
+		return tracePolicy(f, collector, namespace, r)
 	}
 	name := namePrefix + f.Fingerprint
 	exclusions := r.Exclusions(f.HasSeverity)
@@ -62,12 +63,17 @@ func Policy(f analyze.Finding, collector, namespace string, r protect.Rules) v1a
 }
 
 // tracePolicy returns the policy of a trace finding: named advisor-<fingerprint>, targeting the
-// collector by name, matching the finding's matchers and keeping none of the spans they select.
-func tracePolicy(f analyze.Finding, collector, namespace string) v1alpha1.TelemetryPolicy {
+// collector by name, matching the finding's matchers followed by one negated exact matcher on the
+// resource attribute k8s.namespace.name per protected namespace, and keeping none of the spans
+// they select.
+func tracePolicy(f analyze.Finding, collector, namespace string, r protect.Rules) v1alpha1.TelemetryPolicy {
 	name := namePrefix + f.Fingerprint
-	match := make([]v1alpha1.Matcher, 0, len(f.Match))
+	match := make([]v1alpha1.Matcher, 0, len(f.Match)+len(r.Namespaces))
 	for i := range f.Match {
 		match = append(match, *f.Match[i].DeepCopy())
+	}
+	for _, protected := range r.Namespaces {
+		match = append(match, v1alpha1.Matcher{ResourceAttribute: protect.NamespaceAttribute, Exact: new(protected), Negate: true})
 	}
 
 	return v1alpha1.TelemetryPolicy{

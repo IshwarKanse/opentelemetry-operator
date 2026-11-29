@@ -26,6 +26,7 @@ import (
 type sp struct {
 	trace, id, parent uint64
 	service           string
+	namespace         string
 	name              string
 	attrs             map[string]string
 	err               bool
@@ -51,6 +52,9 @@ func buildTraces(spans ...sp) ptrace.Traces {
 		rs := traces.ResourceSpans().AppendEmpty()
 		if s.service != "" {
 			rs.Resource().Attributes().PutStr("service.name", s.service)
+		}
+		if s.namespace != "" {
+			rs.Resource().Attributes().PutStr("k8s.namespace.name", s.namespace)
 		}
 		span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 		span.SetTraceID(testTraceID(s.trace))
@@ -225,7 +229,7 @@ func TestTraces_MetricsScrapeIsKindScrape(t *testing.T) {
 	for i := range uint64(100) {
 		spans = append(spans,
 			sp{trace: 1 + i, id: 10 + i, service: "checkout", name: "GET /metrics", attrs: map[string]string{"http.route": "/metrics"}},
-			sp{trace: 1001 + i, id: 2000 + i, service: "checkout", name: "GET /stats", attrs: map[string]string{"http.route": "/stats", "user_agent.original": "Prometheus/2.53.0"}},
+			sp{trace: 1001 + i, id: 2000 + i, service: "checkout", name: "GET /livez", attrs: map[string]string{"http.route": "/livez", "user_agent.original": "Prometheus/2.53.0"}},
 			sp{trace: 3001 + i, id: 4000 + i, service: "checkout", name: "GET /readyz", attrs: map[string]string{"http.route": "/readyz", "user_agent.original": "kube-probe/1.31"}},
 		)
 	}
@@ -237,7 +241,7 @@ func TestTraces_MetricsScrapeIsKindScrape(t *testing.T) {
 	for _, f := range findings {
 		kinds[*f.Match[1].Exact] = f.Kind
 	}
-	assert.Equal(t, map[string]string{"/metrics": KindScrape, "/stats": KindScrape, "/readyz": KindProbe}, kinds)
+	assert.Equal(t, map[string]string{"/metrics": KindScrape, "/livez": KindScrape, "/readyz": KindProbe}, kinds)
 }
 
 func TestTraces_UserAgentOnlyProbeWithoutRouteIsNoFinding(t *testing.T) {
@@ -249,21 +253,19 @@ func TestTraces_UserAgentOnlyProbeWithoutRouteIsNoFinding(t *testing.T) {
 	assert.Empty(t, Traces(buildTraces(spans...), traceRules(t, true)))
 }
 
-// TestTraces_UserAgentQualifiesARouteOutsideTheList pins a known gap: a probe that qualifies only
-// by its user agent makes a finding on its route, and the finding's matchers select every span of
-// that route, probe or not. The replay rejects such a policy only when it orphans or drops a
-// protected span of the sample.
-func TestTraces_UserAgentQualifiesARouteOutsideTheList(t *testing.T) {
+// TestTraces_UserAgentOnRouteOutsideTheListIsNoFinding: a probe or scrape whose routes are outside
+// the list is no finding, since a matcher on its route would select every span of that route,
+// probe or not.
+func TestTraces_UserAgentOnRouteOutsideTheListIsNoFinding(t *testing.T) {
 	var spans []sp
 	for i := range uint64(100) {
-		spans = append(spans, sp{trace: 1 + i, id: 10 + i, service: "checkout", name: "GET /", attrs: map[string]string{"http.route": "/", "user_agent.original": "kube-probe/1.31"}})
+		spans = append(spans,
+			sp{trace: 1 + i, id: 10 + i, service: "checkout", name: "GET /", attrs: map[string]string{"http.route": "/", "url.path": "/", "user_agent.original": "kube-probe/1.31"}},
+			sp{trace: 1001 + i, id: 2000 + i, service: "checkout", name: "GET /stats", attrs: map[string]string{"http.route": "/stats", "user_agent.original": "Prometheus/2.53.0"}},
+		)
 	}
 
-	findings := Traces(buildTraces(spans...), traceRules(t, true))
-
-	require.Len(t, findings, 1)
-	assert.Equal(t, KindProbe, findings[0].Kind)
-	assert.Equal(t, v1alpha1.Matcher{SpanAttribute: "http.route", Exact: new("/")}, findings[0].Match[1])
+	assert.Empty(t, Traces(buildTraces(spans...), traceRules(t, true)))
 }
 
 func TestTraces_RouteKey(t *testing.T) {
@@ -272,8 +274,12 @@ func TestTraces_RouteKey(t *testing.T) {
 		spans = append(spans,
 			// url.path when there is no http.route.
 			sp{trace: 1 + i, id: 10 + i, service: "checkout", name: "GET", attrs: map[string]string{"url.path": "/readyz"}},
-			// http.route when there are both.
+			// http.route when both have a listed value.
 			sp{trace: 1001 + i, id: 2000 + i, service: "checkout", name: "GET", attrs: map[string]string{"http.route": "/livez", "url.path": "/livez"}},
+			// url.path when only it has a listed value: a catch-all route.
+			sp{trace: 3001 + i, id: 4000 + i, service: "checkout", name: "GET", attrs: map[string]string{"http.route": "/{path}", "url.path": "/healthz"}},
+			// http.route when only it has a listed value.
+			sp{trace: 5001 + i, id: 6000 + i, service: "inventory", name: "GET", attrs: map[string]string{"http.route": "/metrics", "url.path": "/internal/metrics"}},
 		)
 	}
 
@@ -286,7 +292,56 @@ func TestTraces_RouteKey(t *testing.T) {
 	assert.ElementsMatch(t, [][]v1alpha1.Matcher{
 		{{ResourceAttribute: "service.name", Exact: new("checkout")}, {SpanAttribute: "url.path", Exact: new("/readyz")}},
 		{{ResourceAttribute: "service.name", Exact: new("checkout")}, {SpanAttribute: "http.route", Exact: new("/livez")}},
+		{{ResourceAttribute: "service.name", Exact: new("checkout")}, {SpanAttribute: "url.path", Exact: new("/healthz")}},
+		{{ResourceAttribute: "service.name", Exact: new("inventory")}, {SpanAttribute: "http.route", Exact: new("/metrics")}},
 	}, matchers)
+	for _, f := range findings {
+		assert.Contains(t, []string{"/healthz", "/readyz", "/livez", "/metrics"}, *f.Match[1].Exact, "a finding matches only a listed path")
+	}
+}
+
+// TestTraces_ListedValueOnTheOtherAttributeIsNotTheSameRoute: a trace whose spans carry the listed
+// path on different attributes is no candidate, since one matcher would not select them all.
+func TestTraces_ListedValueOnTheOtherAttributeIsNotTheSameRoute(t *testing.T) {
+	var spans []sp
+	for i := range uint64(100) {
+		trace := 1 + i
+		spans = append(spans,
+			sp{trace: trace, id: trace * 10, service: "checkout", name: "GET", attrs: map[string]string{"http.route": "/healthz"}},
+			sp{trace: trace, id: trace*10 + 1, parent: trace * 10, service: "checkout", name: "check", attrs: map[string]string{"http.route": "/{path}", "url.path": "/healthz"}},
+		)
+	}
+
+	assert.Empty(t, Traces(buildTraces(spans...), traceRules(t, true)))
+}
+
+// TestTraces_SkipsProtectedNamespaces: a span in a protected namespace is never a candidate.
+func TestTraces_SkipsProtectedNamespaces(t *testing.T) {
+	r, err := protect.FromSpec(v1alpha1.AdvisorProtect{Namespaces: []string{"payments"}})
+	require.NoError(t, err)
+	shop := probes(100, 1, "checkout", "/healthz")
+	payments := probes(50, 1001, "checkout", "/healthz")
+	for i := range shop {
+		shop[i].namespace = "shop"
+	}
+	for i := range payments {
+		payments[i].namespace = "payments"
+	}
+	// A two-span trace with one span in the protected namespace.
+	mixed := []sp{
+		{trace: 9001, id: 90010, service: "checkout", namespace: "shop", name: "GET /healthz", attrs: map[string]string{"http.route": "/healthz"}},
+		{trace: 9001, id: 90011, parent: 90010, service: "checkout", namespace: "payments", name: "check", attrs: map[string]string{"http.route": "/healthz"}},
+	}
+
+	findings := Traces(buildTraces(slices.Concat(shop, payments, mixed)...), r)
+
+	require.Len(t, findings, 1)
+	assert.Equal(t, 100, findings[0].Records)
+
+	// Without the protection, every probe span counts.
+	findings = Traces(buildTraces(slices.Concat(shop, payments, mixed)...), traceRules(t, true))
+	require.Len(t, findings, 1)
+	assert.Equal(t, 152, findings[0].Records)
 }
 
 func TestTraces_OneFindingPerServiceAndRoute(t *testing.T) {
