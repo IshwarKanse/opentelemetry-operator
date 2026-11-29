@@ -22,10 +22,10 @@ func TestIsVariable(t *testing.T) {
 		"10.0.0.1", "10.0.0.1:8080", "fe80::1", "2001:db8::1", "[::1]:443",
 		// Hex of 8 characters or more.
 		"3f9a2c1b", "0xdeadbeef", "a1b2c3d4e5f6a7b8",
-		// Numbers, with or without a unit.
-		"200", "0.003s", "12ms", "-5", "1.5e3", "42%", "512Mi", "10GB", "7d", "3µs",
+		// Numbers of 4 digits or more, with a decimal point, or with a unit.
+		"1234", "123456", "-1234", "0.003s", "12ms", "1.5e3", "0.5", "42%", "10GB", "512MiB", "3µs", "2h", "7m", "64B", "5s",
 		// Inside quotes, brackets and trailing punctuation.
-		`"2026-11-29T10:00:00Z",`, "(10.0.0.1)", "[12ms]", `"3f9a2c1b"}`, "200,", "10:00:00.",
+		`"2026-11-29T10:00:00Z",`, "(10.0.0.1)", "[12ms]", `"3f9a2c1b"}`, "1234,", "10:00:00.",
 	}
 	for _, token := range variable {
 		assert.True(t, isVariable(token), "%q", token)
@@ -34,6 +34,10 @@ func TestIsVariable(t *testing.T) {
 		"GET", "/healthz", "kube-probe/1.31", "v1.2.3", "1.2.3", "user-12", "id=12", "db-7",
 		"nginx-7d9f8c6b5-x2x4z", "deadbee", "-", "{}", "error:", "I1129", "Mozilla/5.0",
 		"/api/v1/orders/12345", `{"ts":"2026-11-29T10:00:00Z"}`, "12ab", "::",
+		// Integers of 1 to 3 digits stay literal: they are often status or exit codes (R70).
+		"200", "500", "404,", "7", "-5", "999",
+		// Units outside the list.
+		"512Mi", "7d", "3x",
 	}
 	for _, token := range literal {
 		assert.False(t, isVariable(token), "%q", token)
@@ -46,5 +50,14 @@ func TestMaskTokens(t *testing.T) {
 	// Split as Drain splits: trimmed, on single spaces; an empty token is masked, as .*? matches
 	// it.
 	assert.Equal(t, []string{"2026-11-29T10:00:00Z", "GET", "/healthz", "200", "", "0.003s", "kube-probe/1.31"}, tokens)
-	assert.Equal(t, []bool{true, false, false, true, true, true, false}, masked)
+	assert.Equal(t, []bool{true, false, false, false, true, true, false}, masked)
+}
+
+func TestIsSmallInteger(t *testing.T) {
+	for _, token := range []string{"0", "7", "200", "500,", "(404)", "-5", "+12", "999"} {
+		assert.True(t, isSmallInteger(token), "%q", token)
+	}
+	for _, token := range []string{"1000", "0.5", "12ms", "abc", "", "-", "2xx", "1e3"} {
+		assert.False(t, isSmallInteger(token), "%q", token)
+	}
 }

@@ -229,10 +229,10 @@ func TestLogs_SkipsProtectedRecords(t *testing.T) {
 	var records []rec
 	for i := range 40 {
 		records = append(records,
-			rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("order %d processed", i)},
-			rec{namespace: "shop", container: "api", sevText: "ERROR", sevNum: plog.SeverityNumberError, body: fmt.Sprintf("order %d processed", i)},
+			rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("order %d processed", 1000+i)},
+			rec{namespace: "shop", container: "api", sevText: "ERROR", sevNum: plog.SeverityNumberError, body: fmt.Sprintf("order %d processed", 1000+i)},
 			// No severity, and the body is protected by a pattern.
-			rec{namespace: "shop", container: "api", body: fmt.Sprintf("order %d failed", i)},
+			rec{namespace: "shop", container: "api", body: fmt.Sprintf("order %d failed", 1000+i)},
 		)
 	}
 
@@ -254,10 +254,10 @@ func TestLogs_Kinds(t *testing.T) {
 	})...)
 	// 120 of the 230: more than half of the group.
 	records = append(records, repeat(120, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processed order %d in %dms", i, i%7)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processed order %d in %dms", 1000+i, i%7)}
 	})...)
 	records = append(records, repeat(30, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("sent confirmation to customer %d", i)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("sent confirmation to customer %d", 1000+i)}
 	})...)
 	records = append(records, repeat(30, func(i int) rec {
 		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("GET /readyz 200 0.00%ds", i%10)}
@@ -270,16 +270,16 @@ func TestLogs_Kinds(t *testing.T) {
 		kinds[f.Samples[0]] = f.Kind
 	}
 	assert.Equal(t, map[string]string{
-		"cache miss for key user-0":       KindDebug,
-		"processed order 0 in 0ms":        KindRepeated,
-		"sent confirmation to customer 0": KindPattern,
-		"GET /readyz 200 0.000s":          KindProbe,
+		"cache miss for key user-0":          KindDebug,
+		"processed order 1000 in 0ms":        KindRepeated,
+		"sent confirmation to customer 1000": KindPattern,
+		"GET /readyz 200 0.000s":             KindProbe,
 	}, kinds)
 }
 
 func TestLogs_SharesAndBytes(t *testing.T) {
 	records := repeat(300, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processed order %d", i)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processed order %d", 1000+i)}
 	})
 	// A pattern under 1% of the bytes is not a finding.
 	records = append(records, rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: "started"})
@@ -317,10 +317,10 @@ func oneRecordSize(t *testing.T, lr plog.LogRecord) int64 {
 
 func TestLogs_RecordSizeIgnoresResource(t *testing.T) {
 	plain := buildLogs(repeat(10, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d", i)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d", 1000+i)}
 	})...)
 	heavy := buildLogs(repeat(10, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d", i)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d", 1000+i)}
 	})...)
 	for _, rl := range heavy.ResourceLogs().All() {
 		rl.Resource().Attributes().PutStr("k8s.pod.uid", strings.Repeat("u", 200))
@@ -333,7 +333,7 @@ func TestLogs_RecordSizeIgnoresResource(t *testing.T) {
 func TestLogs_Samples(t *testing.T) {
 	long := strings.Repeat("é", 400)
 	logs := buildLogs(repeat(5, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("événement %d %s", i, long)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("événement %d %s", 1000+i, long)}
 	})...)
 
 	findings := Logs(logs, defaultRules(t))
@@ -345,7 +345,7 @@ func TestLogs_Samples(t *testing.T) {
 		assert.True(t, utf8.ValidString(sample))
 		assert.Equal(t, 300, utf8.RuneCountInString(sample))
 		// The first three in arrival order.
-		assert.True(t, strings.HasPrefix(sample, fmt.Sprintf("événement %d é", i)), sample)
+		assert.True(t, strings.HasPrefix(sample, fmt.Sprintf("événement %d é", 1000+i)), sample)
 	}
 }
 
@@ -382,7 +382,7 @@ func TestLogs_DropsTemplateWithoutLiteral(t *testing.T) {
 func TestLogs_MatchPinsTheGroup(t *testing.T) {
 	// A severity number without text falls in the group with no severity text.
 	logs := buildLogs(repeat(20, func(i int) rec {
-		return rec{sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", i)}
+		return rec{sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", 1000+i)}
 	})...)
 
 	findings := Logs(logs, defaultRules(t))
@@ -401,7 +401,7 @@ func TestLogs_MatchPinsTheGroup(t *testing.T) {
 
 	// A namespace without a container, with a severity text: the texts the cluster has.
 	logs = buildLogs(repeat(20, func(i int) rec {
-		return rec{namespace: "shop", sevText: "INFO", body: fmt.Sprintf("tick %d", i)}
+		return rec{namespace: "shop", sevText: "INFO", body: fmt.Sprintf("tick %d", 1000+i)}
 	})...)
 	findings = Logs(logs, defaultRules(t))
 	require.Len(t, findings, 1)
@@ -418,10 +418,10 @@ func TestLogs_SeverityAllowlist(t *testing.T) {
 	// ignoring case (the first spelling seen), sorted, and quoted.
 	var records []rec
 	for i, text := range []string{"INFO", "info", "Debug", "notice", "(info)", "INFO", "notice", "debug"} {
-		records = append(records, rec{namespace: "shop", container: "api", sevText: text, body: fmt.Sprintf("processed order %d", i)})
+		records = append(records, rec{namespace: "shop", container: "api", sevText: text, body: fmt.Sprintf("processed order %d", 1000+i)})
 	}
 	for i, text := range []string{"I", "Information", "I"} {
-		records = append(records, rec{namespace: "shop", container: "api", sevText: text, body: fmt.Sprintf("sent confirmation to customer %d", i)})
+		records = append(records, rec{namespace: "shop", container: "api", sevText: text, body: fmt.Sprintf("sent confirmation to customer %d", 1000+i)})
 	}
 
 	findings := Logs(buildLogs(records...), defaultRules(t))
@@ -455,11 +455,11 @@ func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
 			// shop/api without severity text: a finding "connection to <*> closed".
 			rec{namespace: "shop", container: "api", body: fmt.Sprintf("connection to db-%d closed", i)},
 			// shop/api with severity text: a finding "processing request <*>".
-			rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processing request %d", i)},
+			rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processing request %d", 1000+i)},
 			// No namespace or container: a finding "tick <*>".
-			rec{sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", i)},
+			rec{sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", 1000+i)},
 			// A protected namespace with lines that share the prefix.
-			rec{namespace: "payments", container: "ledger", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", i)},
+			rec{namespace: "payments", container: "ledger", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", 1000+i)},
 		)
 	}
 	victims := []rec{
@@ -540,7 +540,7 @@ func TestLogs_ClampsShareAndBytes(t *testing.T) {
 	var records []rec
 	for i := range MaxAnalyzedRecords {
 		records = append(records,
-			rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d with a long payload %s", i, strings.Repeat("x", 200))},
+			rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d with a long payload %s", 10000+i, strings.Repeat("x", 200))},
 			rec{namespace: "shop", container: "api", sevText: "INFO", body: "x"},
 		)
 	}
@@ -566,7 +566,7 @@ func TestLogs_GroupsByNamespaceContainerAndSeverityPresence(t *testing.T) {
 			// A severity number without text: the group without severity text.
 			{namespace: "shop", container: "api", sevNum: plog.SeverityNumberInfo},
 		} {
-			r.body = fmt.Sprintf("tick %d", i)
+			r.body = fmt.Sprintf("tick %d", 1000+i)
 			records = append(records, r)
 		}
 	}
@@ -757,6 +757,52 @@ func TestLogs_Empty(t *testing.T) {
 	assert.Empty(t, Logs(plog.NewLogs(), defaultRules(t)))
 }
 
+func TestLogs_StatusCodesStayApart(t *testing.T) {
+	// The same request line with status 200 and with status 500: a status code is a 3-digit
+	// integer, which stays literal and is never made a wildcard, so the two are two findings, and
+	// the policy of the 200 lines keeps the 500 lines (R70). The durations and the large request
+	// IDs are still masked.
+	var records []rec
+	for i := range 50 {
+		status := 200
+		if i%5 == 4 {
+			status = 500
+		}
+		body := fmt.Sprintf("GET /x %d 0.%03ds request %d", status, i, 100000+i)
+		records = append(records, rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: body})
+	}
+	logs := buildLogs(records...)
+	rules := defaultRules(t)
+
+	findings := Logs(logs, rules)
+
+	byRegex := map[string]Finding{}
+	for _, f := range findings {
+		byRegex[*f.Match[len(f.Match)-1].Regex] = f
+	}
+	require.Contains(t, byRegex, `^GET /x 200 .*? request .*?`)
+	require.Contains(t, byRegex, `^GET /x 500 .*? request .*?`)
+	ok, failed := byRegex[`^GET /x 200 .*? request .*?`], byRegex[`^GET /x 500 .*? request .*?`]
+	assert.Equal(t, 40, ok.Records)
+	assert.Equal(t, 10, failed.Records)
+	assert.NotEqual(t, ok.Fingerprint, failed.Fingerprint)
+
+	policy := v1alpha1.TelemetryPolicy{}
+	policy.Name = "status-200"
+	policy.Spec.Policy = v1alpha1.PolicySpec{
+		ID:   ok.Fingerprint,
+		Name: ok.Title,
+		Log:  &v1alpha1.LogTarget{Match: append(slices.Clone(ok.Match), rules.Exclusions(ok.HasSeverity)...), Keep: "none"},
+	}
+	result := replay.Run(t.Context(), policy, intake.Sample{Logs: logs}, rules)
+	assert.Empty(t, result.Message)
+	assert.Equal(t, int64(40), result.Dropped, "the 200 lines")
+	assert.Equal(t, int64(10), result.Kept, "the 500 lines")
+	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
+		assert.Equal(t, strings.HasPrefix(lr.Body().AsString(), "GET /x 200 "), matches(t, ok.Match, res, lr), lr.Body().AsString())
+	})
+}
+
 func TestLogs_StableFingerprintAcrossPasses(t *testing.T) {
 	// Two passes whose lines differ only in timestamps, dates, times, IDs, addresses and numbers,
 	// and in which every record of a pass has the same date, the same address: unmasked, those
@@ -819,7 +865,7 @@ func TestLogs_LayoutsWithTheSameTemplateAreOneFinding(t *testing.T) {
 	var records []rec
 	for i := range 20 {
 		records = append(records,
-			rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("user %d logged in", i)},
+			rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("user %d logged in", 1000+i)},
 			rec{namespace: "shop", container: "api", sevText: "info", body: fmt.Sprintf("user %s logged in", []string{"bob", "alice", "carol", "dave"}[i%4])},
 		)
 	}
@@ -833,15 +879,15 @@ func TestLogs_LayoutsWithTheSameTemplateAreOneFinding(t *testing.T) {
 	// INFO and info are one text ignoring case: the first spelling stays.
 	assert.Equal(t, `^(INFO)$`, *f.Match[2].Regex)
 	// The first three samples by arrival, across both layouts.
-	assert.Equal(t, []string{"user 0 logged in", "user bob logged in", "user 1 logged in"}, f.Samples)
+	assert.Equal(t, []string{"user 1000 logged in", "user bob logged in", "user 1001 logged in"}, f.Samples)
 }
 
 func TestLogs_AllMaskedLinesCountButMakeNoFinding(t *testing.T) {
 	records := repeat(30, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("2026-11-29T10:00:%02dZ %d %dms", i, i, i)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("2026-11-29T10:00:%02dZ %d %dms", i, 1000+i, i)}
 	})
 	records = append(records, repeat(30, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("tick %d", i)}
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("tick %d", 1000+i)}
 	})...)
 
 	findings := Logs(buildLogs(records...), defaultRules(t))
