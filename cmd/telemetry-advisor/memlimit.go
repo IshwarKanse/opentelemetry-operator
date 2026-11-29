@@ -35,7 +35,7 @@ func applyMemoryLimit(logger logr.Logger, getenv func(string) string, files []st
 	if !ok {
 		return
 	}
-	soft := limit * memoryLimitPercent / 100
+	soft := limit / 100 * memoryLimitPercent
 	setLimit(soft)
 	logger.Info("set the Go memory limit from the container's", "memoryLimitBytes", soft, "cgroupLimitBytes", limit)
 }

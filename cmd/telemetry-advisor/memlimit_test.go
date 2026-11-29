@@ -83,16 +83,22 @@ func TestApplyMemoryLimit(t *testing.T) {
 
 	// 80% of the cgroup's limit, logged once.
 	calls, lines := run(nil, "v2-limited")
-	assert.Equal(t, []call{{limit: 512 << 20 * 8 / 10}}, calls)
+	// limit / 100 * percent, which cannot overflow.
+	assert.Equal(t, []call{{limit: 512 << 20 / 100 * 80}}, calls)
 	require.Len(t, lines, 1)
 	assert.Equal(t, "set the Go memory limit from the container's", lines[0]["msg"])
-	assert.InDelta(t, float64(512<<20*8/10), lines[0]["memoryLimitBytes"], 0)
+	assert.InDelta(t, float64(512<<20/100*80), lines[0]["memoryLimitBytes"], 0)
 	assert.InDelta(t, float64(512<<20), lines[0]["cgroupLimitBytes"], 0)
 
 	// GOMEMLIMIT wins: the runtime has read it.
 	calls, lines = run(map[string]string{"GOMEMLIMIT": "300MiB"}, "v2-limited")
 	assert.Empty(t, calls)
 	assert.Empty(t, lines)
+
+	// The largest limit that is not "no limit" does not overflow.
+	calls, _ = run(nil, "v1-near-unlimited")
+	require.Len(t, calls, 1)
+	assert.Positive(t, calls[0].limit)
 
 	// No limit found: nothing.
 	calls, lines = run(nil, "v2-unlimited")
