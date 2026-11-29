@@ -23,23 +23,31 @@ import (
 	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
 )
 
-// UnknownCollector stands for the collector of an export that does not name one in the
-// x-telemetry-collector metadata. Such exports are counted, but not stored: no recommendation
-// can name their collector.
+// UnknownCollector is the name under which the receiver counts the exports that do not name
+// their collector in the x-telemetry-collector metadata. Such exports are counted, but not
+// stored: no recommendation can name their collector. A collector that is really named
+// "unknown" is stored as any other, though its count shares the line.
 const UnknownCollector = "unknown"
 
 // CollectorName returns the collector that sent the export of ctx: the value of the gRPC
 // metadata that the collectors' tap sets (telemetrypolicy.AdvisorCollectorHeader), or
 // UnknownCollector.
 func CollectorName(ctx context.Context) string {
+	name, _ := collectorFrom(ctx)
+	return name
+}
+
+// collectorFrom returns the collector that sent the export of ctx, and whether the export named
+// it.
+func collectorFrom(ctx context.Context) (string, bool) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return UnknownCollector
+		return UnknownCollector, false
 	}
 	if values := md.Get(telemetrypolicy.AdvisorCollectorHeader); len(values) > 0 && values[0] != "" {
-		return values[0]
+		return values[0], true
 	}
-	return UnknownCollector
+	return UnknownCollector, false
 }
 
 // Count is what the advisor has received from one collector since it started.
@@ -102,16 +110,16 @@ func (r *Receiver) count(collector string, logs, spans int) {
 	r.counts[collector] = count
 }
 
-// collector returns the collector that sent the export of ctx, and warns, once, about exports
-// that do not name one.
-func (r *Receiver) collector(ctx context.Context) string {
-	name := CollectorName(ctx)
-	if name == UnknownCollector {
+// collector returns the collector that sent the export of ctx and whether the export named it,
+// and warns, once, about exports that do not.
+func (r *Receiver) collector(ctx context.Context) (string, bool) {
+	name, named := collectorFrom(ctx)
+	if !named {
 		r.unknownWarned.Do(func() {
 			warn(r.logger, "received telemetry without the x-telemetry-collector metadata; counting it under \""+UnknownCollector+"\" without analyzing it")
 		})
 	}
-	return name
+	return name, named
 }
 
 // warn logs msg at warning level when logger is backed by zap; logr itself has no warning
@@ -132,10 +140,10 @@ type logsService struct {
 
 // Export stores and counts the log records of req for the collector that sent them.
 func (s *logsService) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
-	collector := s.receiver.collector(ctx)
+	collector, named := s.receiver.collector(ctx)
 	logs := req.Logs()
 	s.receiver.count(collector, logs.LogRecordCount(), 0)
-	if collector != UnknownCollector {
+	if named {
 		s.receiver.store.AddLogs(collector, logs)
 	}
 	return plogotlp.NewExportResponse(), nil
@@ -149,10 +157,10 @@ type tracesService struct {
 
 // Export stores and counts the spans of req for the collector that sent them.
 func (s *tracesService) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
-	collector := s.receiver.collector(ctx)
+	collector, named := s.receiver.collector(ctx)
 	traces := req.Traces()
 	s.receiver.count(collector, 0, traces.SpanCount())
-	if collector != UnknownCollector {
+	if named {
 		s.receiver.store.AddTraces(collector, traces)
 	}
 	return ptraceotlp.NewExportResponse(), nil

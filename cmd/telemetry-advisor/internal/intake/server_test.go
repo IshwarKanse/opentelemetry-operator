@@ -124,6 +124,12 @@ func TestReceiver_WarnsOnceAboutUnknownCollector(t *testing.T) {
 
 	assert.Equal(t, []Count{{Collector: UnknownCollector, Logs: 6}}, r.Counts())
 	assert.Empty(t, store.Collectors())
+
+	// A collector really named "unknown" is stored, and does not warn.
+	_, err := clients.logs.Export(from(t, UnknownCollector), plogotlp.NewExportRequestFromLogs(numberedLogs("named", 1)))
+	require.NoError(t, err)
+	assert.Equal(t, []string{UnknownCollector}, store.Collectors())
+	assert.Equal(t, []string{"named-0"}, bodies(store.Snapshot(UnknownCollector).Logs))
 	lines := logLines(t, &out)
 	require.Len(t, lines, 1)
 	assert.Equal(t, "warn", lines[0]["level"])
