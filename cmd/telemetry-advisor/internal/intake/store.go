@@ -24,6 +24,10 @@ const (
 	// MaxSpans is the most spans the store keeps per collector; the oldest go first. Evicting
 	// spans can leave part of a trace behind: the trace analysis must check whole traces.
 	MaxSpans = 100_000
+	// MaxCollectors is the most collectors the store and the receiver's counters track. The
+	// collector name comes from an unauthenticated header that any pod can set, so it must not
+	// grow memory without bound.
+	MaxCollectors = 64
 
 	// randAttribute is the log record attribute that the collectors' tap adds to sample logs on
 	// (telemetrypolicy.tapRandAttribute, which is unexported). The store removes it, so that
@@ -95,7 +99,7 @@ func NewStore(window time.Duration) *Store {
 }
 
 // AddLogs stores a copy of the log records l that collector sent, without the tap's
-// telemetryadvisor.rand attribute.
+// telemetryadvisor.rand attribute. It ignores a collector beyond MaxCollectors.
 func (s *Store) AddLogs(collector string, l plog.Logs) {
 	records := l.LogRecordCount()
 	if records == 0 {
@@ -115,6 +119,9 @@ func (s *Store) AddLogs(collector string, l plog.Logs) {
 	defer s.mu.Unlock()
 	now := s.now()
 	c := s.collector(collector, now)
+	if c == nil {
+		return
+	}
 	s.expire(c, now)
 	c.logs = append(c.logs, logBatch{at: now, logs: logs, records: records})
 	c.logRecords += records
@@ -133,7 +140,8 @@ func (s *Store) AddLogs(collector string, l plog.Logs) {
 	}
 }
 
-// AddTraces stores a copy of the spans t that collector sent.
+// AddTraces stores a copy of the spans t that collector sent. It ignores a collector beyond
+// MaxCollectors.
 func (s *Store) AddTraces(collector string, t ptrace.Traces) {
 	spans := t.SpanCount()
 	if spans == 0 {
@@ -146,6 +154,9 @@ func (s *Store) AddTraces(collector string, t ptrace.Traces) {
 	defer s.mu.Unlock()
 	now := s.now()
 	c := s.collector(collector, now)
+	if c == nil {
+		return
+	}
 	s.expire(c, now)
 	c.traces = append(c.traces, traceBatch{at: now, traces: traces, spans: spans})
 	c.spans += spans
@@ -215,12 +226,16 @@ func (s *Store) Collectors() []string {
 	return names
 }
 
-// collector returns the data of collector, adding it if the store has never received from it.
-// The data of a collector stays when its records leave the window, so that it keeps when the
-// store first received from it.
+// collector returns the data of collector, adding it if the store has never received from it,
+// or nil when that would track more than MaxCollectors. The data of a collector stays when its
+// records leave the window, so that it keeps when the store first received from it. The
+// receiver admits at most MaxCollectors names, so it never meets the limit here.
 func (s *Store) collector(name string, now time.Time) *collectorData {
 	c, ok := s.collectors[name]
 	if !ok {
+		if len(s.collectors) >= MaxCollectors {
+			return nil
+		}
 		c = &collectorData{first: now}
 		s.collectors[name] = c
 	}

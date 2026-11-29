@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -33,6 +34,13 @@ func TestCollectorName(t *testing.T) {
 	assert.Equal(t, "gw", CollectorName(metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-telemetry-collector", "gw"))))
 	// gRPC metadata keys are case-insensitive.
 	assert.Equal(t, "gw", CollectorName(metadata.NewIncomingContext(context.Background(), metadata.Pairs("X-Telemetry-Collector", "gw"))))
+	assert.Equal(t, strings.Repeat("a", 63), CollectorName(metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-telemetry-collector", strings.Repeat("a", 63)))))
+
+	// Anyone can reach the advisor's Service and set the header: only a valid object name
+	// (a DNS-1123 label) is taken as a collector.
+	for _, invalid := range []string{"GW", "gw.example", "gw_1", "-gw", "gw-", "<unknown>", "gw\n", strings.Repeat("a", 64)} {
+		assert.Equal(t, UnknownCollector, CollectorName(metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-telemetry-collector", invalid))), "%q", invalid)
+	}
 }
 
 // testClients are OTLP clients of a receiver served in process.
@@ -134,6 +142,59 @@ func TestReceiver_WarnsOnceAboutUnknownCollector(t *testing.T) {
 	require.Len(t, lines, 1)
 	assert.Equal(t, "warn", lines[0]["level"])
 	assert.Contains(t, lines[0]["msg"], "x-telemetry-collector")
+}
+
+func TestReceiver_InvalidCollectorName(t *testing.T) {
+	var out bytes.Buffer
+	store, _ := newTestStore(time.Hour)
+	r := NewReceiver(store, zap.New(zap.WriteTo(&out)))
+	clients := serveInProcess(t, r)
+
+	for _, name := range []string{"GW", strings.Repeat("a", 64)} {
+		_, err := clients.logs.Export(from(t, name), plogotlp.NewExportRequestFromLogs(numberedLogs("bad", 2)))
+		require.NoError(t, err)
+	}
+
+	assert.Equal(t, []Count{{Collector: UnknownCollector, Logs: 4}}, r.Counts())
+	assert.Empty(t, store.Collectors())
+	lines := logLines(t, &out)
+	require.Len(t, lines, 1)
+	assert.Equal(t, "warn", lines[0]["level"])
+	assert.Contains(t, lines[0]["msg"], "not a valid collector name")
+}
+
+func TestReceiver_CollectorCap(t *testing.T) {
+	require.Equal(t, 64, MaxCollectors)
+	var out bytes.Buffer
+	store, _ := newTestStore(time.Hour)
+	r := NewReceiver(store, zap.New(zap.WriteTo(&out)))
+	clients := serveInProcess(t, r)
+	export := func(collector string) {
+		t.Helper()
+		_, err := clients.logs.Export(from(t, collector), plogotlp.NewExportRequestFromLogs(numberedLogs(collector, 1)))
+		require.NoError(t, err)
+		_, err = clients.traces.Export(from(t, collector), ptraceotlp.NewExportRequestFromTraces(tracesWithNames(collector)))
+		require.NoError(t, err)
+	}
+
+	for i := range MaxCollectors + 2 {
+		export(fmt.Sprintf("collector-%d", i))
+	}
+	// A collector already tracked is still stored.
+	export("collector-0")
+
+	counts := r.Counts()
+	require.Len(t, counts, MaxCollectors+1)
+	assert.Contains(t, counts, Count{Collector: "collector-0", Logs: 2, Spans: 2})
+	assert.Contains(t, counts, Count{Collector: UnknownCollector, Logs: 2, Spans: 2})
+	assert.NotContains(t, store.Collectors(), "collector-64")
+	assert.NotContains(t, store.Collectors(), "collector-65")
+	assert.Len(t, store.Collectors(), MaxCollectors)
+	assert.Equal(t, []string{"collector-0-0", "collector-0-0"}, bodies(store.Snapshot("collector-0").Logs))
+	lines := logLines(t, &out)
+	require.Len(t, lines, 1)
+	assert.Equal(t, "warn", lines[0]["level"])
+	assert.Contains(t, lines[0]["msg"], "64")
 }
 
 func TestReport_LogLine(t *testing.T) {

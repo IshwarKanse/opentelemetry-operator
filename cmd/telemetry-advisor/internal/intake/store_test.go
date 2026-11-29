@@ -258,6 +258,22 @@ func TestStore_Collectors(t *testing.T) {
 	assert.Equal(t, []string{"gw"}, s.Collectors())
 }
 
+func TestStore_CollectorCap(t *testing.T) {
+	s, _ := newTestStore(time.Hour)
+	for i := range MaxCollectors + 1 {
+		s.AddLogs(fmt.Sprintf("collector-%d", i), logsWithBodies("a"))
+	}
+	s.AddTraces("another", tracesWithNames("a"))
+	// A collector already tracked is still stored.
+	s.AddTraces("collector-0", tracesWithNames("b"))
+
+	collectors := s.Collectors()
+	assert.Len(t, collectors, MaxCollectors)
+	assert.NotContains(t, collectors, fmt.Sprintf("collector-%d", MaxCollectors))
+	assert.NotContains(t, collectors, "another")
+	assert.Equal(t, []string{"b"}, spanNames(s.Snapshot("collector-0").Traces))
+}
+
 func TestNewStore_DefaultWindow(t *testing.T) {
 	for _, window := range []time.Duration{0, -time.Minute} {
 		assert.Equal(t, 6*time.Hour, NewStore(window).window)
