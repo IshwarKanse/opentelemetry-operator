@@ -71,9 +71,16 @@ func compareBools(a, b bool) int {
 }
 
 // logGroup is the analyzed, unprotected records of one group.
+//
+// Before Drain sees a body, the tokens that vary from record to record (maskTokens) are taken
+// out of it: Drain clusters the remaining, literal tokens, one Drain per layout of masked
+// positions, and the template gets a wildcard back at each masked position. A masked token left
+// in Drain's input would either count against the similarity (as "<*>") or for it (as a literal
+// placeholder), which would split lines of one kind or join lines of two.
 type logGroup struct {
 	groupKey
-	drain    *drain.Drain
+	// drains are the Drain instances of the group, by layout of masked positions.
+	drains   map[string]*drain.Drain
 	records  int
 	clusters map[*drain.LogCluster]*logCluster
 	order    []*logCluster
@@ -82,6 +89,8 @@ type logGroup struct {
 // logCluster is what a Drain cluster of a group holds.
 type logCluster struct {
 	cluster *drain.LogCluster
+	// layout tells which tokens of the cluster's records are masked.
+	layout  []bool
 	records int
 	// debugRecords is how many of the records are DEBUG or TRACE.
 	debugRecords int
@@ -90,7 +99,13 @@ type logCluster struct {
 	severityTexts map[string]string
 	bytes         int64
 	bodies        []string
-	samples       []string
+	samples       []sample
+}
+
+// sample is a sample text and the position of its record among those the group analyzed.
+type sample struct {
+	position int
+	text     string
 }
 
 // Logs returns the findings of the log records l, sorted by Bytes, descending.
@@ -138,7 +153,7 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 				if !ok {
 					g = &logGroup{
 						groupKey: key,
-						drain:    drain.New(drainConfig()),
+						drains:   map[string]*drain.Drain{},
 						clusters: map[*drain.LogCluster]*logCluster{},
 					}
 					groups[key] = g
@@ -162,13 +177,33 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 	return findings
 }
 
-// add clusters a record of the group.
+// add clusters a record of the group. A record whose tokens are all masked counts in the group
+// but in no cluster: its template would have no literal token.
 func (g *logGroup) add(body, severityText string, size int64) {
 	g.records++
-	cluster := g.drain.Train(body)
+	tokens, masked := maskTokens(body)
+	var skeleton []string
+	var layout strings.Builder
+	for i, token := range tokens {
+		if masked[i] {
+			layout.WriteByte('1')
+		} else {
+			layout.WriteByte('0')
+			skeleton = append(skeleton, token)
+		}
+	}
+	if len(skeleton) == 0 {
+		return
+	}
+	d, ok := g.drains[layout.String()]
+	if !ok {
+		d = drain.New(drainConfig())
+		g.drains[layout.String()] = d
+	}
+	cluster := d.Train(strings.Join(skeleton, " "))
 	c, ok := g.clusters[cluster]
 	if !ok {
-		c = &logCluster{cluster: cluster, severityTexts: map[string]string{}}
+		c = &logCluster{cluster: cluster, layout: masked, severityTexts: map[string]string{}}
 		g.clusters[cluster] = c
 		g.order = append(g.order, c)
 	}
@@ -184,29 +219,95 @@ func (g *logGroup) add(body, severityText string, size int64) {
 	c.bytes += size
 	c.bodies = append(c.bodies, body)
 	if len(c.samples) < maxSamples {
-		c.samples = append(c.samples, sampleText(body))
+		c.samples = append(c.samples, sample{position: g.records, text: sampleText(body)})
 	}
 }
 
-// findings returns the findings of the group's clusters whose records and bytes, scaled to the
+// template returns the template of the cluster's records: Drain's template of their literal
+// tokens, with a wildcard at each masked position. It returns false when Drain's template does
+// not have one token per literal position, as when Drain trimmed a token of blanks away.
+func (c *logCluster) template() (string, bool) {
+	literals := strings.Split(clusterTemplate(c.cluster), " ")
+	tokens := make([]string, len(c.layout))
+	next := 0
+	for i, masked := range c.layout {
+		if masked {
+			tokens[i] = wildcard
+			continue
+		}
+		if next == len(literals) {
+			return "", false
+		}
+		tokens[i] = literals[next]
+		next++
+	}
+	if next != len(literals) {
+		return "", false
+	}
+	return strings.Join(tokens, " "), true
+}
+
+// absorb adds the records of another cluster with the same template to c.
+func (c *logCluster) absorb(other *logCluster) {
+	c.records += other.records
+	c.debugRecords += other.debugRecords
+	for lower, text := range other.severityTexts {
+		if _, seen := c.severityTexts[lower]; !seen {
+			c.severityTexts[lower] = text
+		}
+	}
+	c.bytes += other.bytes
+	c.bodies = append(c.bodies, other.bodies...)
+	c.samples = append(c.samples, other.samples...)
+}
+
+// patterns returns the group's records by template, in the order of each template's first
+// record. Clusters of two layouts can have one template, such as "user <*> logged in" from
+// "user 12 logged in" (a masked number) and from "user bob logged in" (a name Drain made a
+// wildcard): they are one pattern, so that a template is one finding.
+func (g *logGroup) patterns() (templates []string, byTemplate map[string]*logCluster) {
+	byTemplate = map[string]*logCluster{}
+	for _, c := range g.order {
+		template, ok := c.template()
+		if !ok {
+			logger.V(1).Info("skipped a log pattern whose template does not fit its layout", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", clusterTemplate(c.cluster))
+			continue
+		}
+		p, ok := byTemplate[template]
+		if !ok {
+			p = &logCluster{severityTexts: map[string]string{}}
+			byTemplate[template] = p
+			templates = append(templates, template)
+		}
+		p.absorb(c)
+	}
+	for _, p := range byTemplate {
+		slices.SortFunc(p.samples, func(a, b sample) int { return cmp.Compare(a.position, b.position) })
+		p.samples = p.samples[:min(len(p.samples), maxSamples)]
+	}
+	return templates, byTemplate
+}
+
+// findings returns the findings of the group's patterns whose records and bytes, scaled to the
 // whole input, hold at least minSharePercent of totalBytes.
 func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding {
 	var findings []Finding
-	for _, c := range g.order {
-		// A subsample can over-represent a cluster; it never holds more than the input.
+	templates, byTemplate := g.patterns()
+	for _, template := range templates {
+		c := byTemplate[template]
+		// A subsample can over-represent a pattern; it never holds more than the input.
 		bytes := min(scale(c.bytes), totalBytes)
 		share := min(int(bytes*100/totalBytes), 100)
 		if share < minSharePercent {
 			continue
 		}
-		template := clusterTemplate(c.cluster)
 		pattern, ok := bodyRegex(template)
 		if !ok {
 			logger.V(1).Info("skipped a log pattern without a literal token", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template)
 			continue
 		}
 		// Drain trims and splits on single spaces, so a template need not match its records from
-		// the start (leading blanks), and a wildcard does not span a line break: such a cluster
+		// the start (leading blanks), and a wildcard does not span a line break: such a pattern
 		// would make a wrong finding.
 		re, err := regexp.Compile(pattern)
 		if err != nil || !matchesAll(re, c.bodies) {
@@ -216,6 +317,10 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 
 		match := append(g.matchers(c), v1alpha1.Matcher{LogField: "body", Regex: new(pattern)})
 
+		samples := make([]string, len(c.samples))
+		for i, s := range c.samples {
+			samples[i] = s.text
+		}
 		kind := kindOf(template, float64(c.debugRecords)/float64(c.records), float64(c.records)/float64(g.records))
 		findings = append(findings, Finding{
 			Signal:       SignalLogs,
@@ -227,7 +332,7 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 			Records:      int(scale(int64(c.records))),
 			Bytes:        bytes,
 			SharePercent: share,
-			Samples:      slices.Clone(c.samples),
+			Samples:      samples,
 		})
 	}
 	return findings

@@ -715,10 +715,18 @@ func TestLogs_BoundedOnDistinctLines(t *testing.T) {
 	rl.Resource().Attributes().PutStr("k8s.namespace.name", "shop")
 	rl.Resource().Attributes().PutStr("k8s.container.name", "api")
 	lrs := rl.ScopeLogs().AppendEmpty().LogRecords()
+	// Words of letters outside a-f, so that no token is masked as hex.
+	word := func() string {
+		b := make([]byte, 10)
+		for i := range b {
+			b[i] = byte('g' + rnd.IntN(20))
+		}
+		return string(b)
+	}
 	for range 100_000 {
 		lr := lrs.AppendEmpty()
 		lr.SetSeverityText("INFO")
-		lr.Body().SetStr(fmt.Sprintf("event %x %x %x %x %x", rnd.Uint64(), rnd.Uint64(), rnd.Uint64(), rnd.Uint64(), rnd.Uint64()))
+		lr.Body().SetStr(fmt.Sprintf("event %s %s %s %s %s", word(), word(), word(), word(), word()))
 	}
 
 	start := time.Now()
@@ -747,6 +755,101 @@ func TestLogs_Deterministic(t *testing.T) {
 
 func TestLogs_Empty(t *testing.T) {
 	assert.Empty(t, Logs(plog.NewLogs(), defaultRules(t)))
+}
+
+func TestLogs_StableFingerprintAcrossPasses(t *testing.T) {
+	// Two passes whose lines differ only in timestamps, dates, times, IDs, addresses and numbers,
+	// and in which every record of a pass has the same date, the same address: unmasked, those
+	// tokens would stay literal in each pass's template.
+	pass := func(day int, address string) []Finding {
+		var records []rec
+		for i := range 40 {
+			records = append(records,
+				rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf(
+					"2026-11-%02dT10:%02d:00Z reconciled object 3f9a2c1b-7d4e-4f6a-9b8c-0d1e2f3a%04d from %s in %dms (gen 0x%08x)",
+					day, i%60, i, address, 10+i, 1000+i)},
+				rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf(
+					"%02d:%02d:%02d request done {\"id\": \"%08x\", \"took\": \"%dms\", \"at\": \"2026-11-%02d\"}",
+					day%24, i%60, i%60, 0xa0000000+i, i, day)},
+			)
+		}
+		return Logs(buildLogs(records...), defaultRules(t))
+	}
+
+	first, second := pass(29, "10.0.0.1:8080"), pass(30, "[fd00::7]:443")
+
+	require.Len(t, first, 2)
+	require.Len(t, second, 2)
+	for i := range first {
+		assert.Equal(t, first[i].Fingerprint, second[i].Fingerprint)
+		assert.Equal(t, first[i].Match, second[i].Match)
+		assert.Equal(t, first[i].Title, second[i].Title)
+		assert.Equal(t, 40, first[i].Records)
+	}
+	var regexes []string
+	for _, f := range first {
+		regexes = append(regexes, *f.Match[len(f.Match)-1].Regex)
+	}
+	assert.ElementsMatch(t, []string{
+		`^.*? reconciled object .*? from .*? in .*? \(gen .*?`,
+		`^.*? request done \{"id": .*? "took": .*? "at": .*?`,
+	}, regexes)
+}
+
+func TestLogs_QuotedJSONFragmentVerifies(t *testing.T) {
+	logs := buildLogs(repeat(30, func(i int) rec {
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf(
+			`request done {"id": "%08x", "took": "%dms", "at": "2026-11-29T10:00:%02dZ", "path": "/api/v1/orders"}`, 0xb0000000+i, i, i)}
+	})...)
+
+	findings := Logs(logs, defaultRules(t))
+
+	require.Len(t, findings, 1)
+	f := findings[0]
+	assert.Equal(t, 30, f.Records)
+	assert.Equal(t, `^request done \{"id": .*? "took": .*? "at": .*? "path": "/api/v1/orders"\}`, *f.Match[len(f.Match)-1].Regex)
+	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
+		assert.True(t, matches(t, f.Match, res, lr), lr.Body().AsString())
+	})
+}
+
+func TestLogs_LayoutsWithTheSameTemplateAreOneFinding(t *testing.T) {
+	// "user 12 logged in" masks the number; "user bob logged in" leaves the name to Drain. Both
+	// make the template "user <*> logged in", which must be one finding.
+	var records []rec
+	for i := range 20 {
+		records = append(records,
+			rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("user %d logged in", i)},
+			rec{namespace: "shop", container: "api", sevText: "info", body: fmt.Sprintf("user %s logged in", []string{"bob", "alice", "carol", "dave"}[i%4])},
+		)
+	}
+
+	findings := Logs(buildLogs(records...), defaultRules(t))
+
+	require.Len(t, findings, 1)
+	f := findings[0]
+	assert.Equal(t, 40, f.Records)
+	assert.Equal(t, fingerprint(SignalLogs, "shop", "api", true, "user <*> logged in"), f.Fingerprint)
+	// INFO and info are one text ignoring case: the first spelling stays.
+	assert.Equal(t, `^(INFO)$`, *f.Match[2].Regex)
+	// The first three samples by arrival, across both layouts.
+	assert.Equal(t, []string{"user 0 logged in", "user bob logged in", "user 1 logged in"}, f.Samples)
+}
+
+func TestLogs_AllMaskedLinesCountButMakeNoFinding(t *testing.T) {
+	records := repeat(30, func(i int) rec {
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("2026-11-29T10:00:%02dZ %d %dms", i, i, i)}
+	})
+	records = append(records, repeat(30, func(i int) rec {
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("tick %d", i)}
+	})...)
+
+	findings := Logs(buildLogs(records...), defaultRules(t))
+
+	require.Len(t, findings, 1)
+	assert.Equal(t, `^tick .*?`, *findings[0].Match[len(findings[0].Match)-1].Regex)
+	// 30 of the group's 60 records: not more than half.
+	assert.Equal(t, KindPattern, findings[0].Kind)
 }
 
 func TestClusterTemplate(t *testing.T) {
