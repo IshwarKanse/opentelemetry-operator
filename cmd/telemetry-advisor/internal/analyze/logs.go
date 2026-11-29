@@ -85,9 +85,12 @@ type logCluster struct {
 	records int
 	// debugRecords is how many of the records are DEBUG or TRACE.
 	debugRecords int
-	bytes        int64
-	bodies       []string
-	samples      []string
+	// severityTexts are the severity texts of the records, by their lowercase form, each with
+	// its first spelling.
+	severityTexts map[string]string
+	bytes         int64
+	bodies        []string
+	samples       []string
 }
 
 // Logs returns the findings of the log records l, sorted by Bytes, descending.
@@ -140,7 +143,7 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 					}
 					groups[key] = g
 				}
-				g.add(lr.Body().AsString(), isDebugSeverity(lr.SeverityText()), size)
+				g.add(lr.Body().AsString(), lr.SeverityText(), size)
 			}
 		}
 	}
@@ -160,18 +163,23 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 }
 
 // add clusters a record of the group.
-func (g *logGroup) add(body string, debug bool, size int64) {
+func (g *logGroup) add(body, severityText string, size int64) {
 	g.records++
 	cluster := g.drain.Train(body)
 	c, ok := g.clusters[cluster]
 	if !ok {
-		c = &logCluster{cluster: cluster}
+		c = &logCluster{cluster: cluster, severityTexts: map[string]string{}}
 		g.clusters[cluster] = c
 		g.order = append(g.order, c)
 	}
 	c.records++
-	if debug {
+	if isDebugSeverity(severityText) {
 		c.debugRecords++
+	}
+	if severityText != "" {
+		if _, seen := c.severityTexts[strings.ToLower(severityText)]; !seen {
+			c.severityTexts[strings.ToLower(severityText)] = severityText
+		}
 	}
 	c.bytes += size
 	c.bodies = append(c.bodies, body)
@@ -206,7 +214,7 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 			continue
 		}
 
-		match := append(g.matchers(), v1alpha1.Matcher{LogField: "body", Regex: new(pattern)})
+		match := append(g.matchers(c), v1alpha1.Matcher{LogField: "body", Regex: new(pattern)})
 
 		kind := kindOf(template, float64(c.debugRecords)/float64(c.records), float64(c.records)/float64(g.records))
 		findings = append(findings, Finding{
@@ -225,11 +233,14 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 	return findings
 }
 
-// matchers returns the matchers that select the group, and only the group: its namespace and
-// container, or their absence, and the presence or absence of a severity text. The exclusions of
-// the protection rules depend on the presence of a severity text, so a finding must not select
-// records of another group, which those exclusions would not cover.
-func (g *logGroup) matchers() []v1alpha1.Matcher {
+// matchers returns the matchers that select cluster c's records within the group, and nothing
+// outside it: the group's namespace and container, or their absence, and either no severity text
+// or one of the severity texts of c's records. The exclusions of the protection rules depend on
+// the presence of a severity text, so a finding must not select records of another group, which
+// those exclusions would not cover. And the exclusions only know the severity names of protect,
+// so a text finding allows only the texts it has seen: a record whose text names no known level
+// (klog's "E", say) but whose severity number is high is never selected.
+func (g *logGroup) matchers(c *logCluster) []v1alpha1.Matcher {
 	var matchers []v1alpha1.Matcher
 	for _, attr := range []struct{ key, value string }{
 		{protect.NamespaceAttribute, g.namespace},
@@ -242,7 +253,20 @@ func (g *logGroup) matchers() []v1alpha1.Matcher {
 		}
 	}
 	// severity_text is always set: "" when the record has none.
-	return append(matchers, v1alpha1.Matcher{LogField: "severity_text", Exact: new(""), Negate: g.hasSeverityText})
+	if !g.hasSeverityText {
+		return append(matchers, v1alpha1.Matcher{LogField: "severity_text", Exact: new("")})
+	}
+	return append(matchers, v1alpha1.Matcher{LogField: "severity_text", Regex: new(severityAllowlist(c.severityTexts)), CaseInsensitive: true})
+}
+
+// severityAllowlist returns the regex, to match ignoring case, of exactly the given severity
+// texts: each quoted, sorted by their lowercase form.
+func severityAllowlist(texts map[string]string) string {
+	quoted := make([]string, 0, len(texts))
+	for _, lower := range slices.Sorted(maps.Keys(texts)) {
+		quoted = append(quoted, regexp.QuoteMeta(texts[lower]))
+	}
+	return "^(" + strings.Join(quoted, "|") + ")$"
 }
 
 // clusterTemplate returns the template of a Drain cluster. The library keeps it unexported; its

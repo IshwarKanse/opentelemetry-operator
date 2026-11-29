@@ -22,7 +22,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/intake"
 	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/protect"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/replay"
 	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
 )
 
@@ -168,15 +170,12 @@ func TestLogs_FindsProbePattern(t *testing.T) {
 	assert.Equal(t, "ingress-nginx", *first.Match[0].Exact)
 	assert.Equal(t, "k8s.container.name", first.Match[1].ResourceAttribute)
 	assert.Equal(t, "controller", *first.Match[1].Exact)
-	assert.Equal(t, v1alpha1.Matcher{LogField: "severity_text", Exact: new(""), Negate: true}, first.Match[2])
+	assert.Equal(t, v1alpha1.Matcher{LogField: "severity_text", Regex: new("^(INFO)$"), CaseInsensitive: true}, first.Match[2])
 	assert.Equal(t, "body", first.Match[3].LogField)
 	require.NotNil(t, first.Match[3].Regex)
 	assert.True(t, strings.HasPrefix(*first.Match[3].Regex, "^"))
-	for _, m := range []v1alpha1.Matcher{first.Match[0], first.Match[1], first.Match[3]} {
-		assert.False(t, m.Negate)
-	}
 	for _, m := range first.Match {
-		assert.False(t, m.CaseInsensitive)
+		assert.False(t, m.Negate)
 	}
 
 	// The match selects every probe line and nothing else.
@@ -400,7 +399,7 @@ func TestLogs_MatchPinsTheGroup(t *testing.T) {
 	}, f.Match)
 	assert.Equal(t, fingerprint(SignalLogs, "", "", false, "tick <*>"), f.Fingerprint)
 
-	// A namespace without a container, with a severity text.
+	// A namespace without a container, with a severity text: the texts the cluster has.
 	logs = buildLogs(repeat(20, func(i int) rec {
 		return rec{namespace: "shop", sevText: "INFO", body: fmt.Sprintf("tick %d", i)}
 	})...)
@@ -409,9 +408,33 @@ func TestLogs_MatchPinsTheGroup(t *testing.T) {
 	assert.Equal(t, []v1alpha1.Matcher{
 		{ResourceAttribute: "k8s.namespace.name", Exact: new("shop")},
 		{ResourceAttribute: "k8s.container.name", Exists: new(true), Negate: true},
-		{LogField: "severity_text", Exact: new(""), Negate: true},
+		{LogField: "severity_text", Regex: new("^(INFO)$"), CaseInsensitive: true},
 		{LogField: "body", Regex: new(`^tick .*?`)},
 	}, findings[0].Match)
+}
+
+func TestLogs_SeverityAllowlist(t *testing.T) {
+	// One group, two clusters: the allowlist of each holds exactly its own texts, once each
+	// ignoring case (the first spelling seen), sorted, and quoted.
+	var records []rec
+	for i, text := range []string{"INFO", "info", "Debug", "notice", "(info)", "INFO", "notice", "debug"} {
+		records = append(records, rec{namespace: "shop", container: "api", sevText: text, body: fmt.Sprintf("processed order %d", i)})
+	}
+	for i, text := range []string{"I", "Information", "I"} {
+		records = append(records, rec{namespace: "shop", container: "api", sevText: text, body: fmt.Sprintf("sent confirmation to customer %d", i)})
+	}
+
+	findings := Logs(buildLogs(records...), defaultRules(t))
+
+	allowlists := map[string]v1alpha1.Matcher{}
+	for _, f := range findings {
+		require.Len(t, f.Match, 4)
+		allowlists[*f.Match[3].Regex] = f.Match[2]
+	}
+	assert.Equal(t, map[string]v1alpha1.Matcher{
+		`^processed order .*?`:               {LogField: "severity_text", Regex: new(`^(\(info\)|Debug|INFO|notice)$`), CaseInsensitive: true},
+		`^sent confirmation to customer .*?`: {LogField: "severity_text", Regex: new(`^(I|Information)$`), CaseInsensitive: true},
+	}, allowlists)
 }
 
 // TestLogs_MatchAndExclusionsNeverSelectProtected checks the safety property of a finding: its
@@ -452,6 +475,9 @@ func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
 		// A Warning text. (A record protected only by its severity number, without text, is the
 		// accepted exception: no matcher selects on the number, so it is left out here.)
 		{namespace: "shop", container: "api", sevText: "Warning", body: "processing request 44"},
+		// H5: severity texts that name no known level, with a high number (klog's E and W).
+		{namespace: "shop", container: "api", sevText: "E", sevNum: plog.SeverityNumberError, body: "processing request 45"},
+		{namespace: "shop", container: "api", sevText: "W", sevNum: plog.SeverityNumberWarn, body: "processing request 46"},
 		// A protected log type, on the resource and on the record.
 		{sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: "tick 6"},
 		{namespace: "shop", container: "api", body: "connection to db-9 closed"},
@@ -498,6 +524,13 @@ func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
 		rendered, err := telemetrypolicy.Render(policy)
 		require.NoError(t, err, f.Title)
 		t.Logf("%s: %v", f.Title, rendered.Config["log_conditions"])
+
+		// And through the real filter processor: it drops records and no protected one.
+		result := replay.Run(t.Context(), policy, intake.Sample{Logs: logs}, rules)
+		assert.Empty(t, result.Message, f.Title)
+		assert.Positive(t, result.Dropped, f.Title)
+		assert.Zero(t, result.ProtectedDropped, f.Title)
+		assert.True(t, result.Accepted, "%s: %s", f.Title, result.Reason)
 	}
 }
 
