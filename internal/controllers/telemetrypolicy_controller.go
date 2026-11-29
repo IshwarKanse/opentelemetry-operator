@@ -43,6 +43,9 @@ const (
 	telemetryPolicyReasonNoMatchingCollector = "NoMatchingCollector"
 	// telemetryPolicyReasonDisabled means that spec.policy.enabled is false.
 	telemetryPolicyReasonDisabled = "Disabled"
+	// telemetryPolicyReasonUnmanaged is the reason a policy is not applied to a collector whose
+	// spec.managementState is unmanaged: the operator does not render such a collector.
+	telemetryPolicyReasonUnmanaged = "Unmanaged"
 )
 
 // TelemetryPolicyReconciler reports, in the status of each TelemetryPolicy, the collectors the
@@ -113,7 +116,8 @@ func (r *TelemetryPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 // collectorOutcomes returns, sorted by collector name, what became of policy in each collector of
 // its namespace that it names or selects. It computes the configuration of each collector as the
 // collector controller does, with all the policies of the namespace, so that the status agrees
-// with what the collector gets. Collectors being deleted get no policies and are left out.
+// with what the collector gets. Collectors being deleted get no policies and are left out, and
+// unmanaged collectors, which the collector controller does not render, are reported Unmanaged.
 func (r *TelemetryPolicyReconciler) collectorOutcomes(ctx context.Context, policy v1alpha1.TelemetryPolicy) ([]collectorOutcome, error) {
 	collectors := &v1beta1.OpenTelemetryCollectorList{}
 	if err := r.List(ctx, collectors, client.InNamespace(policy.Namespace)); err != nil {
@@ -141,10 +145,20 @@ func (r *TelemetryPolicyReconciler) collectorOutcomes(ctx context.Context, polic
 			return nil, fmt.Errorf("failed to compute the configuration of collector %s: %w", col.Name, err)
 		}
 		for _, outcome := range colOutcomes {
-			if outcome.Policy == policy.Name {
-				outcomes = append(outcomes, collectorOutcome{collector: col.Name, outcome: outcome})
-				break
+			if outcome.Policy != policy.Name {
+				continue
 			}
+			// The collector controller skips an unmanaged collector, so the policy is not in
+			// effect there whatever EffectiveConfig would give it.
+			if col.Spec.ManagementState == v1beta1.ManagementStateUnmanaged {
+				outcome = telemetrypolicy.Outcome{
+					Policy:  policy.Name,
+					Reason:  telemetryPolicyReasonUnmanaged,
+					Message: "collector is not managed by the operator",
+				}
+			}
+			outcomes = append(outcomes, collectorOutcome{collector: col.Name, outcome: outcome})
+			break
 		}
 	}
 	return outcomes, nil

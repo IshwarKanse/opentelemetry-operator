@@ -125,6 +125,70 @@ func TestTelemetryPolicyReconciler_PartiallyApplied(t *testing.T) {
 	})
 }
 
+func TestTelemetryPolicyReconciler_UnmanagedCollector(t *testing.T) {
+	ns := startTelemetryPolicyManager(t)
+	createForTest(t, newPolicyTestCollector("gw", ns, "logs"))
+	unmanaged := newPolicyTestCollector("frozen", ns, "logs")
+	unmanaged.Spec.ManagementState = v1beta1.ManagementStateUnmanaged
+	createForTest(t, unmanaged)
+	onlyUnmanaged := newPolicyTestPolicy("only-unmanaged", ns, "frozen")
+	createForTest(t, onlyUnmanaged)
+	both := newPolicyTestPolicy("both", ns, "gw", "frozen")
+	createForTest(t, both)
+
+	requirePolicyStatus(t, onlyUnmanaged, func(c *assert.CollectT, p *v1alpha1.TelemetryPolicy) {
+		assert.Empty(c, p.Status.AppliedTo)
+		skipped := assertPolicyCondition(c, p, "Skipped", metav1.ConditionTrue, "Unmanaged")
+		assertPolicyCondition(c, p, "Applied", metav1.ConditionFalse, "Unmanaged")
+		if skipped != nil {
+			assert.Contains(c, skipped.Message, "frozen (Unmanaged: collector is not managed by the operator)")
+		}
+	})
+	requirePolicyStatus(t, both, func(c *assert.CollectT, p *v1alpha1.TelemetryPolicy) {
+		assert.Equal(c, []string{"gw"}, p.Status.AppliedTo)
+		applied := assertPolicyCondition(c, p, "Applied", metav1.ConditionTrue, "Applied")
+		assertPolicyCondition(c, p, "Skipped", metav1.ConditionFalse, "Applied")
+		if applied != nil {
+			assert.Contains(c, applied.Message, "frozen (Unmanaged: collector is not managed by the operator)")
+		}
+	})
+}
+
+func TestTelemetryPolicyReconciler_Retarget(t *testing.T) {
+	ns := startTelemetryPolicyManager(t)
+	a := newPolicyTestCollector("gw-a", ns, "logs")
+	createForTest(t, a)
+	b := newPolicyTestCollector("gw-b", ns, "logs")
+	createForTest(t, b)
+	policy := newPolicyTestPolicy("moving", ns, "gw-a")
+	createForTest(t, policy)
+	requirePolicyStatus(t, policy, func(c *assert.CollectT, p *v1alpha1.TelemetryPolicy) {
+		assert.Equal(c, []string{"gw-a"}, p.Status.AppliedTo)
+		assertPolicyCondition(c, p, "Applied", metav1.ConditionTrue, "Applied")
+	})
+	requireCollectorConfigMap(t, a, func(c *assert.CollectT, data string) {
+		assert.Contains(c, data, policyProcessorPrefix)
+	})
+
+	current := &v1alpha1.TelemetryPolicy{}
+	require.NoError(t, k8sClient.Get(t.Context(), client.ObjectKeyFromObject(policy), current))
+	patch := client.MergeFrom(current.DeepCopy())
+	current.Spec.TargetRefs = []v1alpha1.TelemetryTargetRef{{Name: "gw-b"}}
+	require.NoError(t, k8sClient.Patch(t.Context(), current, patch))
+
+	requirePolicyStatus(t, policy, func(c *assert.CollectT, p *v1alpha1.TelemetryPolicy) {
+		assert.Equal(c, []string{"gw-b"}, p.Status.AppliedTo)
+		assertPolicyCondition(c, p, "Applied", metav1.ConditionTrue, "Applied")
+		assertPolicyCondition(c, p, "Skipped", metav1.ConditionFalse, "Applied")
+	})
+	requireCollectorConfigMap(t, b, func(c *assert.CollectT, data string) {
+		assert.Contains(c, data, policyProcessorPrefix)
+	})
+	requireCollectorConfigMap(t, a, func(c *assert.CollectT, data string) {
+		assert.NotContains(c, data, policyProcessorPrefix)
+	})
+}
+
 func TestTelemetryPolicyReconciler_AppliedWhenCollectorAppears(t *testing.T) {
 	ns := startTelemetryPolicyManager(t)
 	policy := newPolicyTestPolicy("before-collector", ns, "gw")
