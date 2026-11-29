@@ -451,3 +451,22 @@ func TestRun_Traces_LogPolicyIgnoresTheSpans(t *testing.T) {
 	assert.Equal(t, int64(1000), res.RecordsIn)
 	assert.Equal(t, int64(600), res.Dropped)
 }
+
+// TestRun_Traces_KeptSpanWithAnUnsampledParentIsNoOrphan keeps a span whose parent was never in the
+// sample, as after an eviction: dropping nothing of its trace does not orphan it.
+func TestRun_Traces_KeptSpanWithAnUnsampledParentIsNoOrphan(t *testing.T) {
+	partial := tspan{trace: 77, id: 771, parent: 770, service: "checkout", name: "SELECT orders"}
+	traces := buildSpans(append(probeTraces(10, 1), partial)...)
+	policy := tracePolicy(
+		v1alpha1.Matcher{ResourceAttribute: "service.name", Exact: new("checkout")},
+		v1alpha1.Matcher{SpanAttribute: "http.route", Exact: new("/healthz")},
+	)
+
+	res := Run(context.Background(), policy, intake.Sample{Traces: traces}, defaultRules(t))
+
+	assert.Empty(t, res.Message)
+	assert.Equal(t, int64(10), res.Dropped)
+	assert.Equal(t, int64(1), res.Kept)
+	assert.Equal(t, int64(0), res.OrphanedSpans)
+	assert.True(t, res.Accepted)
+}
