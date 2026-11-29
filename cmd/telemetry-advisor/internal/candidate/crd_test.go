@@ -89,6 +89,19 @@ func TestManifest_PassesTheCRDValidation(t *testing.T) {
 	}
 }
 
+// TestManifest_ProbeFixturePassesTheCRDValidation validates the manifest of a finding as the
+// analysis makes it, with the matchers that pin its group.
+func TestManifest_ProbeFixturePassesTheCRDValidation(t *testing.T) {
+	v := newCRDValidator(t)
+	r := rules(t, v1alpha1.AdvisorProtect{})
+	finding := fixtureProbeFinding(t, r)
+
+	manifest, err := Manifest(Policy(finding, "gw", "observability", r), "advisor-"+finding.Fingerprint)
+	require.NoError(t, err)
+
+	assert.Empty(t, v.validate(t, manifest), manifest)
+}
+
 // TestCRDValidator_RejectsInvalidPolicies keeps the validator honest: it must reject what the API
 // server rejects.
 func TestCRDValidator_RejectsInvalidPolicies(t *testing.T) {

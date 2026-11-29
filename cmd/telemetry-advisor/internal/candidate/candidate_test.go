@@ -5,12 +5,15 @@ package candidate
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"sigs.k8s.io/yaml"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
@@ -129,20 +132,40 @@ func TestManifest_HasLinkAnnotation(t *testing.T) {
 }
 
 func TestManifest_IsClean(t *testing.T) {
-	p := Policy(probeFinding(true), "gw", "observability", rules(t, v1alpha1.AdvisorProtect{}))
+	r := rules(t, v1alpha1.AdvisorProtect{})
+	for name, p := range map[string]v1alpha1.TelemetryPolicy{
+		"hand-built finding": Policy(probeFinding(true), "gw", "observability", r),
+		"probe fixture":      Policy(fixtureProbeFinding(t, r), "gw", "observability", r),
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest, err := Manifest(p, "advisor-0123456789ab")
+			require.NoError(t, err)
 
-	manifest, err := Manifest(p, "advisor-0123456789ab")
+			var doc map[string]any
+			require.NoError(t, yaml.Unmarshal([]byte(manifest), &doc))
+			assert.ElementsMatch(t, []string{"apiVersion", "kind", "metadata", "spec"}, keys(doc))
+			metadata, ok := doc["metadata"].(map[string]any)
+			require.True(t, ok)
+			assert.ElementsMatch(t, []string{"name", "namespace", "annotations"}, keys(metadata))
+			assertNoEmptyValues(t, "", doc)
+			assert.NotContains(t, manifest, "status")
+			assert.NotContains(t, manifest, "creationTimestamp")
+		})
+	}
+}
+
+// fixtureProbeFinding returns the first finding of the analysis of the shared probe fixture: its
+// health probe lines.
+func fixtureProbeFinding(t *testing.T, r protect.Rules) analyze.Finding {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "testdata", "logs-probe.json"))
 	require.NoError(t, err)
-
-	var doc map[string]any
-	require.NoError(t, yaml.Unmarshal([]byte(manifest), &doc))
-	assert.ElementsMatch(t, []string{"apiVersion", "kind", "metadata", "spec"}, keys(doc))
-	metadata, ok := doc["metadata"].(map[string]any)
-	require.True(t, ok)
-	assert.ElementsMatch(t, []string{"name", "namespace", "annotations"}, keys(metadata))
-	assertNoEmptyValues(t, "", doc)
-	assert.NotContains(t, manifest, "status")
-	assert.NotContains(t, manifest, "creationTimestamp")
+	logs, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(data)
+	require.NoError(t, err)
+	findings := analyze.Logs(logs, r)
+	require.NotEmpty(t, findings)
+	require.Equal(t, analyze.KindProbe, findings[0].Kind)
+	return findings[0]
 }
 
 func TestManifest_RoundTripPassesTheCRDRules(t *testing.T) {
@@ -185,14 +208,22 @@ func keys(m map[string]any) []string {
 	return out
 }
 
-// assertNoEmptyValues fails for an empty string, map or list, or a null, anywhere in v.
+// matchKeys are the match keys of a matcher. An empty string under one is a value to compare
+// with, such as exact: "" for a record without a severity text, not an empty field.
+var matchKeys = map[string]bool{"exact": true, "regex": true, "startsWith": true, "endsWith": true, "contains": true}
+
+// assertNoEmptyValues fails for an empty string other than a match key's value, an empty map or
+// list, or a null, anywhere in v.
 func assertNoEmptyValues(t *testing.T, path string, v any) {
 	t.Helper()
 	switch value := v.(type) {
 	case nil:
 		t.Errorf("%s is null", path)
 	case string:
-		assert.NotEmpty(t, value, path)
+		key := path[strings.LastIndex(path, ".")+1:]
+		if !matchKeys[key] {
+			assert.NotEmpty(t, value, path)
+		}
 	case map[string]any:
 		assert.NotEmpty(t, value, path)
 		for k, item := range value {
