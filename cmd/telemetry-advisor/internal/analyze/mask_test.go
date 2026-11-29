@@ -81,6 +81,15 @@ func TestClassify(t *testing.T) {
 		{token: `"took":1234,`, slot: slot{kind: keyMaskedSlot, value: `"took":`}, class: numberClass},
 		{token: `{"method":"GET",`, slot: slot{kind: drainSlot}},
 		{token: "(http://example.com)", slot: slot{kind: drainSlot}},
+		// Any leading ASCII punctuation but "_", "-" and "." (R82), and trailing punctuation on the
+		// value.
+		{token: "|status=200|", slot: slot{kind: fixedSlot, value: "|status=200|"}},
+		{token: `,"status":500`, slot: slot{kind: fixedSlot, value: `,"status":500`}},
+		{token: "([status=200])", slot: slot{kind: fixedSlot, value: "([status=200])"}},
+		{token: "#took=1234us;", slot: slot{kind: keyMaskedSlot, value: "#took="}, class: numberClass},
+		{token: "-status=200", slot: slot{kind: drainSlot}},
+		{token: "_status=200", slot: slot{kind: fixedSlot, value: "_status=200"}},
+		{token: "key=)", slot: slot{kind: drainSlot}},
 		{token: "method=GET", slot: slot{kind: drainSlot}},
 		{token: "user=bob", slot: slot{kind: drainSlot}},
 		{token: "http://example.com/x", slot: slot{kind: drainSlot}},

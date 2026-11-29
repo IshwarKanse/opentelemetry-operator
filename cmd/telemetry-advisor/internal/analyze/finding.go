@@ -100,9 +100,11 @@ type templatePart struct {
 	literal bool
 }
 
-// wildcardPart is a token that varies: ".*?".
+// wildcardPart is a token that varies. Its regex, \S*, is one token: Drain splits on spaces, so a
+// position of a template is one token without blanks, and a wildcard that could span blanks would
+// let a pattern select longer lines with tokens inserted around it (R81).
 func wildcardPart() templatePart {
-	return templatePart{text: wildcard, regex: ".*?"}
+	return templatePart{text: wildcard, regex: `\S*`}
 }
 
 // fixedPart is a token that is the same in every record.
@@ -110,9 +112,9 @@ func fixedPart(token string) templatePart {
 	return templatePart{text: token, regex: regexp.QuoteMeta(token), literal: token != ""}
 }
 
-// prefixedPart is a key=value or key:value token whose value varies: the key, then ".*?".
+// prefixedPart is a key=value or key:value token whose value varies: the key, then \S*.
 func prefixedPart(key string) templatePart {
-	return templatePart{text: key + wildcard, regex: regexp.QuoteMeta(key) + ".*?", literal: true}
+	return templatePart{text: key + wildcard, regex: regexp.QuoteMeta(key) + `\S*`, literal: true}
 }
 
 // drainPart is a token of a Drain template: a wildcard when Drain made it one, else literal.

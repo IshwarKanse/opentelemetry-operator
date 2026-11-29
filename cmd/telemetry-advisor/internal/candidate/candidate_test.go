@@ -40,7 +40,7 @@ func probeFinding(hasSeverity bool) analyze.Finding {
 		Match: []v1alpha1.Matcher{
 			{ResourceAttribute: "k8s.namespace.name", Exact: new("ingress-nginx")},
 			{ResourceAttribute: "k8s.container.name", Exact: new("controller")},
-			{LogField: "body", Regex: new(`^GET /healthz 200 .*? kube-probe/1\.31`)},
+			{LogField: "body", Regex: new(`^GET /healthz 200 \S* kube-probe/1\.31\s*$`)},
 		},
 		HasSeverity: hasSeverity,
 		Records:     600,

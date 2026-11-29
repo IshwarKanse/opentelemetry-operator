@@ -89,7 +89,7 @@ func logFinding(fp string, bytes int64, share int) analyze.Finding {
 			{ResourceAttribute: "k8s.namespace.name", Exact: new("ingress-nginx")},
 			{ResourceAttribute: "k8s.container.name", Exact: new("controller")},
 			{LogField: "severity_text", Regex: new("^(INFO)$"), CaseInsensitive: true},
-			{LogField: "body", Regex: new(`^GET /healthz 200 .*? kube-probe/1\.31`)},
+			{LogField: "body", Regex: new(`^GET /healthz 200 \S* kube-probe/1\.31\s*$`)},
 		},
 		HasSeverity:  true,
 		Records:      600,

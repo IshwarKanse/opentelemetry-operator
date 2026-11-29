@@ -73,6 +73,12 @@ const (
 	// and comma of a JSON value or the brackets of an address with a port.
 	leadingPunctuation  = "\"'`([{<"
 	trailingPunctuation = "\"'`)]}>,;:.!?"
+	// keyPunctuation is what can come before the key of a key=value token: any ASCII
+	// punctuation but "_", "-" and ".", which can begin a key or a flag (R82).
+	keyPunctuation = "!\"#$%&'()*+,/:;<=>?@[\\]^`{|}~"
+	// valuePunctuation is what can come after the value of a key=value token: the same, less
+	// "%", a unit, and with ".", which can end a sentence.
+	valuePunctuation = "!\"#$&'()*+,/:;<=>?@[\\]^`{|}~."
 )
 
 // splitTokens splits a body as Drain does: trimmed, on single spaces.
@@ -83,12 +89,13 @@ func splitTokens(body string) []string {
 // classify returns the slot of a token in a layout and, for a masked one, the class of its value.
 //
 //   - An empty token (two spaces in a row) and a token that varies from record to record
-//     (variableClass) are masked: wildcards of the template whole, which ".*?" matches.
+//     (variableClass) are masked: wildcards of the template whole, which \S* matches.
 //   - A small integer (isSmallInteger) is fixed: the layout holds its value, so that lines with
 //     different values are clustered apart and it is never made a wildcard (R70).
-//   - A key=value or key:value token, also behind leading punctuation such as "(status=200)", is
-//     classified by its value (R75, R79): it is fixed when the value is a small integer, and
-//     masked after its key, punctuation included, when the value varies.
+//   - A key=value or key:value token, also behind leading punctuation such as "(status=200)" or
+//     "|status=200|", is classified by its value without its trailing punctuation (R75, R79,
+//     R82): it is fixed when the value is a small integer, and masked after its key, punctuation
+//     included, when the value varies.
 //   - Any other token is Drain's to cluster.
 func classify(token string) (slot, valueClass) {
 	if token == "" {
@@ -100,10 +107,13 @@ func classify(token string) (slot, valueClass) {
 	if isSmallInteger(token) {
 		return slot{kind: fixedSlot, value: token}, notVariable
 	}
-	rest := strings.TrimLeft(token, leadingPunctuation)
+	rest := strings.TrimLeft(token, keyPunctuation)
 	if m := keyValueToken.FindStringSubmatch(rest); m != nil {
-		key, value := token[:len(token)-len(rest)]+m[1], m[2]
-		if isSmallInteger(value) {
+		key, value := token[:len(token)-len(rest)]+m[1], strings.TrimRight(m[2], valuePunctuation)
+		switch {
+		case value == "":
+			return slot{kind: drainSlot}, notVariable
+		case isSmallInteger(value):
 			return slot{kind: fixedSlot, value: token}, notVariable
 		}
 		if class := variableClass(value); class != notVariable {

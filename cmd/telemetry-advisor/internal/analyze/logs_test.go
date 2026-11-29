@@ -395,7 +395,7 @@ func TestLogs_MatchPinsTheGroup(t *testing.T) {
 		{ResourceAttribute: "k8s.namespace.name", Exists: new(true), Negate: true},
 		{ResourceAttribute: "k8s.container.name", Exists: new(true), Negate: true},
 		{LogField: "severity_text", Exact: new("")},
-		{LogField: "body", Regex: new(`^tick .*?\s*$`)},
+		{LogField: "body", Regex: new(`^tick \S*\s*$`)},
 	}, f.Match)
 	assert.Equal(t, fingerprint(SignalLogs, "", "", false, "tick <*>"), f.Fingerprint)
 
@@ -409,7 +409,7 @@ func TestLogs_MatchPinsTheGroup(t *testing.T) {
 		{ResourceAttribute: "k8s.namespace.name", Exact: new("shop")},
 		{ResourceAttribute: "k8s.container.name", Exists: new(true), Negate: true},
 		{LogField: "severity_text", Regex: new("^(INFO)$"), CaseInsensitive: true},
-		{LogField: "body", Regex: new(`^tick .*?\s*$`)},
+		{LogField: "body", Regex: new(`^tick \S*\s*$`)},
 	}, findings[0].Match)
 }
 
@@ -432,8 +432,8 @@ func TestLogs_SeverityAllowlist(t *testing.T) {
 		allowlists[*f.Match[3].Regex] = f.Match[2]
 	}
 	assert.Equal(t, map[string]v1alpha1.Matcher{
-		`^processed order .*?\s*$`:               {LogField: "severity_text", Regex: new(`^(\(info\)|Debug|INFO|notice)$`), CaseInsensitive: true},
-		`^sent confirmation to customer .*?\s*$`: {LogField: "severity_text", Regex: new(`^(I|Information)$`), CaseInsensitive: true},
+		`^processed order \S*\s*$`:               {LogField: "severity_text", Regex: new(`^(\(info\)|Debug|INFO|notice)$`), CaseInsensitive: true},
+		`^sent confirmation to customer \S*\s*$`: {LogField: "severity_text", Regex: new(`^(I|Information)$`), CaseInsensitive: true},
 	}, allowlists)
 }
 
@@ -495,7 +495,7 @@ func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
 	for _, f := range findings {
 		regexes[*f.Match[len(f.Match)-1].Regex] = true
 	}
-	for _, want := range []string{`^connection to .*? closed\s*$`, `^processing request .*?\s*$`, `^tick .*?\s*$`} {
+	for _, want := range []string{`^connection to \S* closed\s*$`, `^processing request \S*\s*$`, `^tick \S*\s*$`} {
 		assert.True(t, regexes[want], "no finding %s in %v", want, regexes)
 	}
 	protected := 0
@@ -780,9 +780,9 @@ func TestLogs_StatusCodesStayApart(t *testing.T) {
 	for _, f := range findings {
 		byRegex[*f.Match[len(f.Match)-1].Regex] = f
 	}
-	require.Contains(t, byRegex, `^GET /x 200 .*? request .*?\s*$`)
-	require.Contains(t, byRegex, `^GET /x 500 .*? request .*?\s*$`)
-	ok, failed := byRegex[`^GET /x 200 .*? request .*?\s*$`], byRegex[`^GET /x 500 .*? request .*?\s*$`]
+	require.Contains(t, byRegex, `^GET /x 200 \S* request \S*\s*$`)
+	require.Contains(t, byRegex, `^GET /x 500 \S* request \S*\s*$`)
+	ok, failed := byRegex[`^GET /x 200 \S* request \S*\s*$`], byRegex[`^GET /x 500 \S* request \S*\s*$`]
 	assert.Equal(t, 40, ok.Records)
 	assert.Equal(t, 10, failed.Records)
 	assert.NotEqual(t, ok.Fingerprint, failed.Fingerprint)
@@ -869,12 +869,12 @@ func TestLogs_ConstantCodesAreRestored(t *testing.T) {
 	for _, tt := range []struct {
 		name, line, regex, other string
 	}{
-		{name: "sqlstate", line: "query %d done sqlstate 00000", regex: `^query .*? done sqlstate 00000\s*$`, other: "query 100001 done sqlstate 23505"},
-		{name: "hresult", line: "call %d failed hr 0x00000000 ok", regex: `^call .*? failed hr 0x00000000 ok\s*$`, other: "call 100001 failed hr 0x80004005 ok"},
-		{name: "duration", line: "upstream %d answered in 500s", regex: `^upstream .*? answered in 500s\s*$`, other: "upstream 100001 answered in 12ms"},
-		{name: "constant date stays a wildcard", line: "job %d finished on 2026-11-29", regex: `^job .*? finished on .*?\s*$`},
-		{name: "constant UUID stays a wildcard", line: "job %d of 3f9a2c1b-7d4e-4f6a-9b8c-0d1e2f3a4b5c finished", regex: `^job .*? of .*? finished\s*$`},
-		{name: "constant address stays a wildcard", line: "job %d from 10.0.0.1:8080 finished", regex: `^job .*? from .*? finished\s*$`},
+		{name: "sqlstate", line: "query %d done sqlstate 00000", regex: `^query \S* done sqlstate 00000\s*$`, other: "query 100001 done sqlstate 23505"},
+		{name: "hresult", line: "call %d failed hr 0x00000000 ok", regex: `^call \S* failed hr 0x00000000 ok\s*$`, other: "call 100001 failed hr 0x80004005 ok"},
+		{name: "duration", line: "upstream %d answered in 500s", regex: `^upstream \S* answered in 500s\s*$`, other: "upstream 100001 answered in 12ms"},
+		{name: "constant date stays a wildcard", line: "job %d finished on 2026-11-29", regex: `^job \S* finished on \S*\s*$`},
+		{name: "constant UUID stays a wildcard", line: "job %d of 3f9a2c1b-7d4e-4f6a-9b8c-0d1e2f3a4b5c finished", regex: `^job \S* of \S* finished\s*$`},
+		{name: "constant address stays a wildcard", line: "job %d from 10.0.0.1:8080 finished", regex: `^job \S* from \S* finished\s*$`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			logs := buildLogs(linesOf(40, func(i int) string { return fmt.Sprintf(tt.line, 100000+i) })...)
@@ -896,7 +896,7 @@ func TestLogs_ConstantCodesAreRestored(t *testing.T) {
 	logs := buildLogs(linesOf(40, func(i int) string { return fmt.Sprintf("query %d done sqlstate %05d", 100000+i, i%2*23505) })...)
 	findings := Logs(logs, defaultRules(t))
 	require.Len(t, findings, 1)
-	assert.Equal(t, `^query .*? done sqlstate .*?\s*$`, bodyRegexOf(findings[0]))
+	assert.Equal(t, `^query \S* done sqlstate \S*\s*$`, bodyRegexOf(findings[0]))
 }
 
 func TestLogs_KeyValueStatusStaysApart(t *testing.T) {
@@ -912,8 +912,8 @@ func TestLogs_KeyValueStatusStaysApart(t *testing.T) {
 
 	require.Len(t, findings, 2)
 	ok, failed := findings[0], findings[1]
-	assert.Equal(t, `^method=GET path=/x status=200 took=.*?\s*$`, bodyRegexOf(ok))
-	assert.Equal(t, `^method=GET path=/x status=500 took=.*?\s*$`, bodyRegexOf(failed))
+	assert.Equal(t, `^method=GET path=/x status=200 took=\S*\s*$`, bodyRegexOf(ok))
+	assert.Equal(t, `^method=GET path=/x status=500 took=\S*\s*$`, bodyRegexOf(failed))
 	assert.Equal(t, 80, ok.Records)
 	assert.Equal(t, 20, failed.Records)
 	assert.Equal(t, fingerprint(SignalLogs, "shop", "api", true, "method=GET path=/x status=200 took=<*>"), ok.Fingerprint)
@@ -966,8 +966,121 @@ func TestLogs_TimeLikeNumbersStableAcrossDays(t *testing.T) {
 
 	assert.Equal(t, first.Fingerprint, second.Fingerprint)
 	// A masked token is a wildcard whole, its parenthesis too.
-	assert.Equal(t, `^job .*? finished on .*? at .*? .*? ms\)\s*$`, bodyRegexOf(first))
+	assert.Equal(t, `^job \S* finished on \S* at \S* \S* ms\)\s*$`, bodyRegexOf(first))
 	assert.Equal(t, bodyRegexOf(first), bodyRegexOf(second))
+}
+
+// assertEachDropsItsOwn replays the policy of every finding of logs and asserts that it drops
+// exactly the finding's own records, and that the findings cover all wantRecords records.
+func assertEachDropsItsOwn(t *testing.T, logs plog.Logs, wantRecords int) {
+	t.Helper()
+	rules := defaultRules(t)
+	findings := Logs(logs, rules)
+	total := 0
+	for _, f := range findings {
+		dropped, _ := replayDrops(t, f, logs, rules)
+		assert.Equal(t, int64(f.Records), dropped, "the policy of %s drops other records", bodyRegexOf(f))
+		total += f.Records
+	}
+	assert.Equal(t, wantRecords, total, "findings: %d", len(findings))
+}
+
+func TestLogs_WildcardStaysInItsToken(t *testing.T) {
+	// A wildcard is one token (\S*): a pattern of a shorter line does not select a longer one
+	// with a token inserted, here status=500 (R81). The keyed-only lines, which cluster by their
+	// layout (R80), are among the cases.
+	ts := func(i int) string { return fmt.Sprintf("2026-11-29T10:%02d:%02dZ", i/60, i%60) }
+	for _, tt := range []struct {
+		name         string
+		short, other func(i int) string
+	}{
+		{
+			name:  "keyed only",
+			short: func(i int) string { return fmt.Sprintf("ts=%s took=%dus", ts(i), 1000+i) },
+			other: func(i int) string { return fmt.Sprintf("ts=%s status=500 took=%dus", ts(i), 2000+i) },
+		},
+		{
+			name:  "leading masked tokens",
+			short: func(i int) string { return fmt.Sprintf("%s 10.0.0.%d took=%dus", ts(i), i%250, 1000+i) },
+			other: func(i int) string { return fmt.Sprintf("%s 10.0.0.%d status=500 took=%dus", ts(i), i%250, 2000+i) },
+		},
+		{
+			name:  "one key",
+			short: func(i int) string { return fmt.Sprintf("took=%dus", 1000+i) },
+			other: func(i int) string { return fmt.Sprintf("took=%dus status=500", 2000+i) },
+		},
+		{
+			name:  "spaced JSON",
+			short: func(i int) string { return fmt.Sprintf(`{"ts":%d, "took":%d}`, 1764412800+i, 1000+i) },
+			other: func(i int) string { return fmt.Sprintf(`{"ts":%d, "status":500, "took":%d}`, 1764412800+i, 2000+i) },
+		},
+		{
+			name:  "Drain tokens",
+			short: func(i int) string { return fmt.Sprintf("ts=%s took=%dus done", ts(i), 1000+i) },
+			other: func(i int) string { return fmt.Sprintf("ts=%s status=500 took=%dus done", ts(i), 2000+i) },
+		},
+		{
+			name:  "leading timestamp",
+			short: func(i int) string { return fmt.Sprintf("%s request done took=%dus", ts(i), 1000+i) },
+			other: func(i int) string { return fmt.Sprintf("%s status=500 request done took=%dus", ts(i), 2000+i) },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := buildLogs(append(linesOf(80, tt.short), linesOf(20, tt.other)...)...)
+
+			assertEachDropsItsOwn(t, logs, 100)
+		})
+	}
+}
+
+func TestLogs_KeyedOnlyLines(t *testing.T) {
+	// Lines whose tokens are all key=value, fixed or masked, cluster by their layout (R80).
+	for _, tt := range []struct {
+		name, regex string
+		line        func(i int) string
+	}{
+		{name: "brace", line: func(i int) string { return fmt.Sprintf("{status=200, id=%d}", 100000+i) }, regex: `^\{status=200, id=\S*\s*$`},
+		{name: "fixed", line: func(int) string { return "status=200 code=1" }, regex: `^status=200 code=1\s*$`},
+		{name: "masked and fixed", line: func(i int) string { return fmt.Sprintf("2026-11-29T10:00:%02dZ status=200", i%60) }, regex: `^\S* status=200\s*$`},
+		{name: "one masked value", line: func(i int) string { return fmt.Sprintf("took=%dus", 1000+i) }, regex: `^took=\S*\s*$`},
+		{name: "constant values", line: func(int) string { return "rc=12345 hr=0x80004005" }, regex: `^rc=12345 hr=0x80004005\s*$`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := buildLogs(linesOf(40, tt.line)...)
+
+			findings := Logs(logs, defaultRules(t))
+
+			require.Len(t, findings, 1)
+			assert.Equal(t, tt.regex, bodyRegexOf(findings[0]))
+			assertEachDropsItsOwn(t, logs, 40)
+		})
+	}
+
+	// A line of only masked tokens and bare small integers still makes no finding.
+	assert.Empty(t, Logs(buildLogs(linesOf(40, func(i int) string { return fmt.Sprintf("2026-11-29T10:00:%02dZ 200", i%60) })...), defaultRules(t)))
+}
+
+func TestLogs_KeyValueBehindAnyPunctuation(t *testing.T) {
+	// Any leading run of ASCII punctuation but "_", "-" and "." is trimmed to find the key (R82).
+	for _, tt := range []struct{ name, ok, other string }{
+		{name: "pipes", ok: "req %d done |status=200|", other: "req %d done |status=500|"},
+		{name: "comma-led JSON", ok: `req %d done ,"status":200`, other: `req %d done ,"status":500`},
+		{name: "single quotes", ok: "req %d done 'status=200'", other: "req %d done 'status=500'"},
+		{name: "angle brackets", ok: "req %d done <status=200>", other: "req %d done <status=500>"},
+		{name: "nested", ok: "req %d done ([status=200])", other: "req %d done ([status=500])"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			records := append(linesOf(80, func(i int) string { return fmt.Sprintf(tt.ok, 100000+i) }),
+				linesOf(20, func(i int) string { return fmt.Sprintf(tt.other, 100080+i) })...)
+			logs := buildLogs(records...)
+
+			findings := Logs(logs, defaultRules(t))
+
+			require.Len(t, findings, 2)
+			assert.Equal(t, 80, findings[0].Records)
+			assertEachDropsItsOwn(t, logs, 100)
+		})
+	}
 }
 
 func TestLogs_WhitespaceTokenIsNotMasked(t *testing.T) {
@@ -977,7 +1090,7 @@ func TestLogs_WhitespaceTokenIsNotMasked(t *testing.T) {
 	findings := Logs(logs, defaultRules(t))
 
 	require.Len(t, findings, 1)
-	assert.Equal(t, "^multi line .*? \n continued here\\s*$", bodyRegexOf(findings[0]))
+	assert.Equal(t, "^multi line \\S* \n continued here\\s*$", bodyRegexOf(findings[0]))
 	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
 		assert.True(t, matches(t, findings[0].Match, res, lr), lr.Body().AsString())
 	})
@@ -1029,8 +1142,8 @@ func TestLogs_StableFingerprintAcrossPasses(t *testing.T) {
 		regexes = append(regexes, *f.Match[len(f.Match)-1].Regex)
 	}
 	assert.ElementsMatch(t, []string{
-		`^.*? reconciled object .*? from .*? in .*? \(gen .*?\s*$`,
-		`^.*? request done \{"id": .*? "took": .*? "at": .*?\s*$`,
+		`^\S* reconciled object \S* from \S* in \S* \(gen \S*\s*$`,
+		`^\S* request done \{"id": \S* "took": \S* "at": \S*\s*$`,
 	}, regexes)
 }
 
@@ -1045,7 +1158,7 @@ func TestLogs_QuotedJSONFragmentVerifies(t *testing.T) {
 	require.Len(t, findings, 1)
 	f := findings[0]
 	assert.Equal(t, 30, f.Records)
-	assert.Equal(t, `^request done \{"id": .*? "took": .*? "at": .*? "path": "/api/v1/orders"\}\s*$`, *f.Match[len(f.Match)-1].Regex)
+	assert.Equal(t, `^request done \{"id": \S* "took": \S* "at": \S* "path": "/api/v1/orders"\}\s*$`, *f.Match[len(f.Match)-1].Regex)
 	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
 		assert.True(t, matches(t, f.Match, res, lr), lr.Body().AsString())
 	})
@@ -1085,7 +1198,7 @@ func TestLogs_AllMaskedLinesCountButMakeNoFinding(t *testing.T) {
 	findings := Logs(buildLogs(records...), defaultRules(t))
 
 	require.Len(t, findings, 1)
-	assert.Equal(t, `^tick .*?\s*$`, *findings[0].Match[len(findings[0].Match)-1].Regex)
+	assert.Equal(t, `^tick \S*\s*$`, *findings[0].Match[len(findings[0].Match)-1].Regex)
 	// 30 of the group's 60 records: not more than half.
 	assert.Equal(t, KindPattern, findings[0].Kind)
 }
