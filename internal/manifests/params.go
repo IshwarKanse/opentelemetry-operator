@@ -31,4 +31,8 @@ type Params struct {
 	// TelemetryPolicies holds the TelemetryPolicy objects in the collector's namespace. It is
 	// only filled when the operator.telemetrypolicy feature gate is enabled.
 	TelemetryPolicies []v1alpha1.TelemetryPolicy
+	// TelemetryAdvisor is the TelemetryAdvisor that taps the collector. It is only set when the
+	// operator.telemetryadvisor feature gate is enabled and exactly one advisor selects the
+	// collector.
+	TelemetryAdvisor *v1alpha1.TelemetryAdvisor
 }

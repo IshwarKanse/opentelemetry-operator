@@ -200,6 +200,7 @@ rules:
 - apiGroups:
   - opentelemetry.io
   resources:
+  - telemetryadvisors
   - telemetrypolicies
   verbs:
   - get

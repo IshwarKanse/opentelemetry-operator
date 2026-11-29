@@ -1,0 +1,158 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package controllers
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	colfg "go.opentelemetry.io/collector/featuregate"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
+	"github.com/open-telemetry/opentelemetry-operator/pkg/featuregate"
+)
+
+func setTelemetryAdvisorGate(t *testing.T, enabled bool) {
+	t.Helper()
+	previous := featuregate.EnableTelemetryAdvisor.IsEnabled()
+	require.NoError(t, colfg.GlobalRegistry().Set(featuregate.EnableTelemetryAdvisor.ID(), enabled))
+	t.Cleanup(func() {
+		assert.NoError(t, colfg.GlobalRegistry().Set(featuregate.EnableTelemetryAdvisor.ID(), previous))
+	})
+}
+
+func TestGetParams_TelemetryAdvisor(t *testing.T) {
+	advisor := func(name, namespace string, selector *metav1.LabelSelector) *v1alpha1.TelemetryAdvisor {
+		return &v1alpha1.TelemetryAdvisor{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec:       v1alpha1.TelemetryAdvisorSpec{Selector: selector},
+		}
+	}
+	instance := v1beta1.OpenTelemetryCollector{ObjectMeta: metav1.ObjectMeta{
+		Name:      "gw",
+		Namespace: "ns-a",
+		Labels:    map[string]string{"tier": "gateway"},
+	}}
+	reconciler := func(cl client.Client) *OpenTelemetryCollectorReconciler {
+		return &OpenTelemetryCollectorReconciler{Client: cl, log: logr.Discard()}
+	}
+	countAdvisorLists := func(listed *bool, err error) interceptor.Funcs {
+		return interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*v1alpha1.TelemetryAdvisorList); ok {
+				*listed = true
+				if err != nil {
+					return err
+				}
+			}
+			return c.List(ctx, list, opts...)
+		}}
+	}
+
+	t.Run("gate enabled sets the advisor that selects the collector", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).WithObjects(
+			advisor("owner", "ns-a", &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "gateway"}}),
+			advisor("agents", "ns-a", &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "agent"}}),
+			advisor("other-namespace", "ns-b", nil),
+		).Build()
+
+		params, err := reconciler(cl).GetParams(t.Context(), instance)
+
+		require.NoError(t, err)
+		require.NotNil(t, params.TelemetryAdvisor)
+		assert.Equal(t, "owner", params.TelemetryAdvisor.Name)
+	})
+
+	t.Run("two advisors selecting the collector set none", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).WithObjects(
+			advisor("first", "ns-a", nil),
+			advisor("second", "ns-a", &metav1.LabelSelector{}),
+		).Build()
+
+		params, err := reconciler(cl).GetParams(t.Context(), instance)
+
+		require.NoError(t, err)
+		assert.Nil(t, params.TelemetryAdvisor)
+	})
+
+	t.Run("gate disabled lists nothing", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, false)
+		listed := false
+		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).
+			WithObjects(advisor("owner", "ns-a", nil)).
+			WithInterceptorFuncs(countAdvisorLists(&listed, nil)).Build()
+
+		params, err := reconciler(cl).GetParams(t.Context(), instance)
+
+		require.NoError(t, err)
+		assert.Nil(t, params.TelemetryAdvisor)
+		assert.False(t, listed)
+	})
+
+	t.Run("a collector being deleted does not list advisors", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		listed := false
+		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).
+			WithInterceptorFuncs(countAdvisorLists(&listed, errors.New("list failed"))).Build()
+		deleting := *instance.DeepCopy()
+		now := metav1.Now()
+		deleting.DeletionTimestamp = &now
+
+		params, err := reconciler(cl).GetParams(t.Context(), deleting)
+
+		require.NoError(t, err)
+		assert.Nil(t, params.TelemetryAdvisor)
+		assert.False(t, listed)
+	})
+
+	t.Run("a list error fails GetParams", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		listErr := errors.New("list failed")
+		listed := false
+		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).
+			WithInterceptorFuncs(countAdvisorLists(&listed, listErr)).Build()
+
+		_, err := reconciler(cl).GetParams(t.Context(), instance)
+
+		require.ErrorIs(t, err, listErr)
+	})
+}
+
+func TestCollectorsInNamespace_TelemetryAdvisor(t *testing.T) {
+	collector := func(name, namespace string) *v1beta1.OpenTelemetryCollector {
+		return &v1beta1.OpenTelemetryCollector{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	}
+	cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).WithObjects(
+		collector("gw", "ns-a"),
+		collector("agent", "ns-a"),
+		collector("elsewhere", "ns-b"),
+	).Build()
+	r := &OpenTelemetryCollectorReconciler{Client: cl, log: logr.Discard()}
+	// An advisor that selects no collector still requeues them all: one it selected before
+	// may need its tap removed.
+	advisor := &v1alpha1.TelemetryAdvisor{
+		ObjectMeta: metav1.ObjectMeta{Name: "advisor", Namespace: "ns-a"},
+		Spec: v1alpha1.TelemetryAdvisorSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "none"}},
+		},
+	}
+
+	requests := r.collectorsInNamespace(t.Context(), advisor)
+
+	assert.ElementsMatch(t, []reconcile.Request{
+		{NamespacedName: client.ObjectKey{Name: "gw", Namespace: "ns-a"}},
+		{NamespacedName: client.ObjectKey{Name: "agent", Namespace: "ns-a"}},
+	}, requests)
+}

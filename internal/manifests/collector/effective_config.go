@@ -14,10 +14,14 @@ import (
 )
 
 // EffectiveConfig returns the configuration the operator gives the collector of params: a copy of
-// its spec.config with the operand TLS defaults applied, when a TLS profile is configured, and,
-// when the operator.telemetrypolicy feature gate is enabled, the processors of the telemetry
-// policies that select the collector. The outcomes report what happened to each selected policy.
-// A sidecar collector gets no policy processors: every selected policy is reported unsupported.
+// its spec.config with the operand TLS defaults applied, when a TLS profile is configured; when
+// the operator.telemetrypolicy feature gate is enabled, the processors of the telemetry policies
+// that select the collector; and, when the operator.telemetryadvisor feature gate is enabled and
+// params.TelemetryAdvisor is set, the tap that sends a sample of the collector's logs and traces
+// to that advisor. The tap is added after the policy processors, so the advisor sees what the
+// policies let through. The outcomes report what happened to each selected policy.
+// A sidecar collector gets no policy processors and no tap: every selected policy is reported
+// unsupported.
 //
 // It is the one place the operator changes a collector's configuration. The ConfigMap and the
 // volume that mounts it both use it, so that their ConfigMap names agree. params.OtelCol is not
@@ -42,6 +46,14 @@ func EffectiveConfig(params manifests.Params) (v1beta1.Config, []telemetrypolicy
 			outcomes = sidecarOutcomes(selected)
 		} else {
 			outcomes = telemetrypolicy.Apply(cfg, selected)
+		}
+	}
+
+	if advisor := params.TelemetryAdvisor; advisor != nil && featuregate.EnableTelemetryAdvisor.IsEnabled() &&
+		params.OtelCol.Spec.Mode != v1beta1.ModeSidecar {
+		if signals := telemetrypolicy.AdvisorSignals(*advisor); len(signals) > 0 {
+			telemetrypolicy.ApplyTap(cfg, params.OtelCol.Name, advisor.Spec.Sampling.EffectivePercent(),
+				telemetrypolicy.AdvisorEndpoint(*advisor), signals...)
 		}
 	}
 	return *cfg, outcomes, nil

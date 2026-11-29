@@ -48,6 +48,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/manifestutils"
 	internalRbac "github.com/open-telemetry/opentelemetry-operator/internal/rbac"
 	collectorStatus "github.com/open-telemetry/opentelemetry-operator/internal/status/collector"
+	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
 	"github.com/open-telemetry/opentelemetry-operator/internal/version"
 	"github.com/open-telemetry/opentelemetry-operator/pkg/collector/upgrade"
 	"github.com/open-telemetry/opentelemetry-operator/pkg/constants"
@@ -188,6 +189,18 @@ func (r *OpenTelemetryCollectorReconciler) GetParams(ctx context.Context, instan
 		}
 		p.TelemetryPolicies = policies.Items
 	}
+
+	// As for policies, a collector being deleted needs no advisor, and a failed list fails the
+	// reconcile rather than silently removing the tap.
+	if featuregate.EnableTelemetryAdvisor.IsEnabled() && instance.DeletionTimestamp == nil {
+		advisors := &v1alpha1.TelemetryAdvisorList{}
+		if err := r.List(ctx, advisors, client.InNamespace(instance.Namespace)); err != nil {
+			return p, fmt.Errorf("failed to list telemetry advisors: %w", err)
+		}
+		// When two or more advisors select the collector, none taps it. The TelemetryAdvisor
+		// controller reports the conflict.
+		p.TelemetryAdvisor, _ = telemetrypolicy.AdvisorFor(advisors.Items, instance)
+	}
 	return p, nil
 }
 
@@ -290,6 +303,7 @@ func NewReconciler(p Params) *OpenTelemetryCollectorReconciler {
 // +kubebuilder:rbac:groups=opentelemetry.io,resources=targetallocators,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=opentelemetry.io,resources=targetallocators/finalizers,verbs=update
 // +kubebuilder:rbac:groups=opentelemetry.io,resources=telemetrypolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=opentelemetry.io,resources=telemetryadvisors,verbs=get;list;watch
 // +kubebuilder:rbac:urls=/version,verbs=get
 
 // Reconcile the current state of an OpenTelemetry collector resource with the desired state.
@@ -376,6 +390,15 @@ func (r *OpenTelemetryCollectorReconciler) SetupWithManager(mgr ctrl.Manager) er
 	if featuregate.EnableTelemetryPolicy.IsEnabled() {
 		ctrlBuilder.Watches(
 			&v1alpha1.TelemetryPolicy{},
+			handler.EnqueueRequestsFromMapFunc(r.collectorsInNamespace),
+		)
+	}
+
+	// A collector's configuration includes the tap of the telemetry advisor that selects it. For
+	// the same reason as policies, any advisor event requeues every collector in its namespace.
+	if featuregate.EnableTelemetryAdvisor.IsEnabled() {
+		ctrlBuilder.Watches(
+			&v1alpha1.TelemetryAdvisor{},
 			handler.EnqueueRequestsFromMapFunc(r.collectorsInNamespace),
 		)
 	}

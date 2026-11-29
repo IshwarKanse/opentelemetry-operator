@@ -176,6 +176,18 @@ func TAServiceFQDN(taName, namespace string) string {
 	return fmt.Sprintf("%s.%s.svc", TAService(taName), namespace)
 }
 
+// TelemetryAdvisor returns the name of the objects of a TelemetryAdvisor's workload: its
+// Deployment, Service, ServiceAccount, Role and RoleBinding.
+func TelemetryAdvisor(advisor string) string {
+	return DNSName(Truncate("%s-telemetry-advisor", 63, advisor))
+}
+
+// TelemetryAdvisorServiceFQDN returns the .svc name of a TelemetryAdvisor's Service. Like
+// TAServiceFQDN, it omits the cluster domain.
+func TelemetryAdvisorServiceFQDN(advisor, namespace string) string {
+	return fmt.Sprintf("%s.%s.svc", TelemetryAdvisor(advisor), namespace)
+}
+
 // OpAMPBridgeService returns the name to use for the OpAMPBridge service.
 func OpAMPBridgeService(opampBridge string) string {
 	return DNSName(Truncate("%s-opamp-bridge", 63, opampBridge))
