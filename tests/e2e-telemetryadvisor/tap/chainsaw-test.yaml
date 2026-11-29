@@ -1,0 +1,170 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: telemetryadvisor-tap
+# A TelemetryAdvisor that samples 50 percent of the logs of collector gw. The operator adds a
+# tap to gw: a copy of its logs pipeline that sets a random record attribute, samples on it and
+# sends to the advisor. 1000 log records without a trace ID are sent to gw: the advisor must
+# receive about half of them, and gw's own debug output must not show the tap's attribute.
+# Requires the operator to run with --feature-gates=operator.telemetryadvisor and with an
+# advisor image the cluster can pull.
+spec:
+  timeouts:
+    apply: 30s
+    assert: 3m
+    cleanup: 2m
+    exec: 5m
+  steps:
+  - name: Install the collector
+    try:
+    - apply:
+        file: 00-install.yaml
+    - assert:
+        file: 00-assert.yaml
+    catch:
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-collector
+  - name: Install the advisor
+    try:
+    - apply:
+        file: 01-install.yaml
+    - assert:
+        file: 01-assert.yaml
+    # The tap is rendered into a new ConfigMap. Wait until the Deployment mounts it before
+    # waiting for the rollout, so the rollout is not the previous one.
+    - script:
+        timeout: 5m
+        content: |
+          set -eu
+          for i in $(seq 1 30); do
+            CM=$(kubectl get deployment gw-collector -n "$NAMESPACE" \
+              -o jsonpath='{.spec.template.spec.volumes[?(@.name=="otc-internal")].configMap.name}')
+            CONFIG=$(kubectl get configmap "$CM" -n "$NAMESPACE" -o jsonpath='{.data.collector\.yaml}')
+            if printf '%s\n' "$CONFIG" | grep -q 'forward/telemetryadvisor-logs'; then
+              echo "Deployment gw-collector mounts ConfigMap $CM, which holds the tap:"
+              printf '%s\n' "$CONFIG"
+              if ! printf '%s\n' "$CONFIG" | grep -q 'sampling_percentage: 50'; then
+                echo "ERROR: the tap does not sample 50 percent"; exit 1
+              fi
+              kubectl rollout status deployment/gw-collector -n "$NAMESPACE" --timeout=2m
+              exit 0
+            fi
+            echo "attempt $i: Deployment gw-collector mounts ConfigMap $CM, which has no tap yet"
+            sleep 5
+          done
+          echo "ERROR: Deployment gw-collector does not mount a ConfigMap with the tap"; exit 1
+    catch:
+    - describe:
+        apiVersion: opentelemetry.io/v1alpha1
+        kind: TelemetryAdvisor
+        name: advisor
+    - get:
+        apiVersion: v1
+        kind: ConfigMap
+        format: yaml
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-telemetry-advisor
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-collector
+    - podLogs:
+        namespace: opentelemetry-operator-system
+        selector: app.kubernetes.io/name=opentelemetry-operator,control-plane=controller-manager
+        tail: 200
+  - name: Send logs without a trace ID
+    try:
+    - apply:
+        file: 02-install.yaml
+    - assert:
+        file: 02-assert.yaml
+    # The collector's debug exporter is only in the user pipeline. Only the pod that mounts the
+    # tap's ConfigMap is checked, and it must have logged all 1000 records, so that the checks
+    # below are not vacuous. No record may carry a trace ID, and none may carry the attributes
+    # that the tap's transform and sampler set on their copy.
+    - script:
+        timeout: 4m
+        content: |
+          set -eu
+          CM=$(kubectl get deployment gw-collector -n "$NAMESPACE" \
+            -o jsonpath='{.spec.template.spec.volumes[?(@.name=="otc-internal")].configMap.name}')
+          POD=$(kubectl get pods -n "$NAMESPACE" \
+            -l app.kubernetes.io/component=opentelemetry-collector,app.kubernetes.io/instance="$NAMESPACE.gw" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.volumes[?(@.name=="otc-internal")].configMap.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' \
+            | awk -v cm="$CM" 'NF == 2 && $2 == cm {print $1}')
+          if [ "$(printf '%s\n' "$POD" | grep -c .)" -ne 1 ]; then
+            echo "ERROR: expected one running collector pod that mounts ConfigMap $CM, found: $POD"; exit 1
+          fi
+          for i in $(seq 1 30); do
+            RECORDS=$(kubectl logs "$POD" -n "$NAMESPACE" -c otc-container | grep -c 'LogRecord #' || true)
+            echo "attempt $i: pod=$POD log records=$RECORDS"
+            if [ "$RECORDS" -ge 1000 ]; then break; fi
+            sleep 5
+          done
+          # One log snapshot for all checks, taken after the batch processor has flushed.
+          sleep 5
+          LOGS=$(kubectl logs "$POD" -n "$NAMESPACE" -c otc-container)
+          RECORDS=$(printf '%s\n' "$LOGS" | grep -c 'LogRecord #' || true)
+          TRACE_IDS=$(printf '%s\n' "$LOGS" | grep -cE 'Trace ID: [0-9a-f]' || true)
+          RAND=$(printf '%s\n' "$LOGS" | grep -c 'telemetryadvisor.rand' || true)
+          RANDOMNESS=$(printf '%s\n' "$LOGS" | grep -c 'sampling.randomness' || true)
+          echo "pod=$POD ConfigMap=$CM log records=$RECORDS with a trace ID=$TRACE_IDS telemetryadvisor.rand=$RAND sampling.randomness=$RANDOMNESS"
+          if [ "$RECORDS" -ne 1000 ]; then
+            echo "ERROR: the collector logged $RECORDS log records, not 1000"; exit 1
+          fi
+          if [ "$TRACE_IDS" -ne 0 ]; then
+            echo "ERROR: log records carry a trace ID"; exit 1
+          fi
+          if [ "$RAND" -ne 0 ] || [ "$RANDOMNESS" -ne 0 ]; then
+            echo "ERROR: the tap's attributes leak into the user pipeline"; exit 1
+          fi
+    # The advisor logs the cumulative count of records it has received from each collector every
+    # 10 seconds. Poll its latest line for gw until two readings 15 seconds apart are equal; the
+    # counts are kept in memory, so the advisor must not have restarted.
+    - script:
+        timeout: 5m
+        content: |
+          set -eu
+          POD=$(kubectl get pods -n "$NAMESPACE" \
+            -l app.kubernetes.io/component=opentelemetry-telemetry-advisor,app.kubernetes.io/instance="$NAMESPACE.advisor" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' \
+            | awk 'NF == 1 {print $1}')
+          if [ "$(printf '%s\n' "$POD" | grep -c .)" -ne 1 ]; then
+            echo "ERROR: expected one running advisor pod, found: $POD"; exit 1
+          fi
+          PREVIOUS=""
+          RECEIVED=""
+          for i in $(seq 1 16); do
+            LINE=$(kubectl logs "$POD" -n "$NAMESPACE" -c telemetry-advisor \
+              | grep -E '"msg":"received"|msg="?received"?' | grep -E '"collector":"gw"|collector="?gw"?( |$)' | tail -n 1)
+            COUNT=$(printf '%s\n' "$LINE" | sed -n -E 's/.*("logs":|logs=)([0-9]+).*/\2/p')
+            echo "attempt $i: logs=${COUNT:-none} line: ${LINE:-none}"
+            if [ -n "$COUNT" ] && [ "$COUNT" = "$PREVIOUS" ]; then
+              RECEIVED=$COUNT
+              break
+            fi
+            PREVIOUS=$COUNT
+            sleep 15
+          done
+          RESTARTS=$(kubectl get pod "$POD" -n "$NAMESPACE" -o jsonpath='{.status.containerStatuses[0].restartCount}')
+          echo "advisor pod=$POD restarts=$RESTARTS records received from gw=${RECEIVED:-unsettled}"
+          if [ "$RESTARTS" -ne 0 ]; then
+            echo "ERROR: the advisor restarted, so its counts are incomplete"; exit 1
+          fi
+          if [ -z "$RECEIVED" ]; then
+            echo "ERROR: the advisor's count for gw did not settle"; exit 1
+          fi
+          if [ "$RECEIVED" -lt 350 ] || [ "$RECEIVED" -gt 650 ]; then
+            echo "ERROR: the advisor received $RECEIVED of 1000 records, outside 350 to 650"; exit 1
+          fi
+    catch:
+    - podLogs:
+        selector: app=telemetrygen-logs
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-telemetry-advisor
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-collector
+        tail: 100
+    - describe:
+        apiVersion: opentelemetry.io/v1alpha1
+        kind: TelemetryAdvisor
+        name: advisor

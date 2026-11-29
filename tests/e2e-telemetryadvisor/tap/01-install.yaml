@@ -1,0 +1,10 @@
+# An advisor without a selector selects every collector in the namespace. It samples half
+# of the logs of gw and has no model.
+apiVersion: opentelemetry.io/v1alpha1
+kind: TelemetryAdvisor
+metadata:
+  name: advisor
+spec:
+  signals: [logs]
+  sampling:
+    percent: 50

@@ -1,0 +1,25 @@
+# Sends 1000 log records to gw. telemetrygen sets no trace ID on log records unless
+# --trace-id is given, so the tap's logs sampler must take its randomness from the
+# telemetryadvisor.rand record attribute. --rate raises the default of one record per
+# second. backoffLimit 0: a retried Job would send the records a second time.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: telemetrygen-logs
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: telemetrygen-logs
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: telemetrygen
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.164.0
+        args:
+        - logs
+        - --otlp-endpoint=gw-collector:4317
+        - --otlp-insecure
+        - --logs=1000
+        - --rate=100

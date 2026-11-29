@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: advisor-telemetry-advisor
+status:
+  readyReplicas: 1
+  (conditions[?type == 'Available']):
+  - status: "True"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: advisor-telemetry-advisor
+spec:
+  ports:
+  - name: otlp-grpc
+    port: 4317
+---
+apiVersion: opentelemetry.io/v1alpha1
+kind: TelemetryAdvisor
+metadata:
+  name: advisor
+status:
+  (collectors[?name == 'gw']):
+  - name: gw
+  (conditions[?type == 'Ready']):
+  - status: "True"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  (starts_with(name, 'gw-collector-')): true
+data:
+  collector.yaml:
+    (contains(@, 'forward/telemetryadvisor-logs')): true
+    (contains(@, 'probabilistic_sampler/telemetryadvisor-logs')): true
