@@ -4,7 +4,18 @@
 package v1alpha1
 
 import (
+	"time"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const (
+	// DefaultAdvisorSamplingPercent is the percent of the telemetry the advisor samples when
+	// spec.sampling.percent is unset. It matches the CRD default.
+	DefaultAdvisorSamplingPercent int32 = 1
+	// DefaultAdvisorSamplingWindow is the window each analysis covers when
+	// spec.sampling.window is unset. It matches the CRD default.
+	DefaultAdvisorSamplingWindow = 6 * time.Hour
 )
 
 // TelemetryAdvisorSpec defines the desired state of TelemetryAdvisor.
@@ -57,6 +68,7 @@ type TelemetryAdvisorSpec struct {
 // AdvisorSampling says how much of the telemetry the advisor samples.
 type AdvisorSampling struct {
 	// Percent of the telemetry to sample, from 1 to 100. Defaults to 1.
+	// Read it through EffectivePercent.
 	// +optional
 	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=1
@@ -64,11 +76,32 @@ type AdvisorSampling struct {
 	Percent int32 `json:"percent,omitempty"`
 
 	// Window is how much recent telemetry each analysis covers. Defaults to 6h.
-	// A typed Go client sends an unset window as "0s", so readers treat zero as 6h.
+	// A typed Go client sends an unset window as "0s", which the CRD default does not
+	// replace, so read it through EffectiveWindow.
 	// +optional
 	// +kubebuilder:default="6h"
+	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Format=duration
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	Window metav1.Duration `json:"window,omitempty"`
+}
+
+// EffectivePercent returns the percent of the telemetry to sample:
+// DefaultAdvisorSamplingPercent when Percent is zero or negative, otherwise Percent.
+func (s AdvisorSampling) EffectivePercent() int32 {
+	if s.Percent <= 0 {
+		return DefaultAdvisorSamplingPercent
+	}
+	return s.Percent
+}
+
+// EffectiveWindow returns the window each analysis covers:
+// DefaultAdvisorSamplingWindow when Window is zero or negative, otherwise Window.
+func (s AdvisorSampling) EffectiveWindow() time.Duration {
+	if s.Window.Duration <= 0 {
+		return DefaultAdvisorSamplingWindow
+	}
+	return s.Window.Duration
 }
 
 // AdvisorProtect says which telemetry the advisor must never recommend dropping.
@@ -117,7 +150,7 @@ type AdvisorModel struct {
 	// +optional
 	// +kubebuilder:default=anthropic
 	// +kubebuilder:validation:Enum=openai;anthropic
-	Protocol string `json:"protocol"`
+	Protocol string `json:"protocol,omitempty"`
 
 	// Endpoint is the base URL of the model API, such as https://models.example/v1.
 	// +required
@@ -127,7 +160,8 @@ type AdvisorModel struct {
 	// Name of the model. Defaults to claude-sonnet-5-5.
 	// +optional
 	// +kubebuilder:default=claude-sonnet-5-5
-	Name string `json:"name"`
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name,omitempty"`
 
 	// CredentialsSecret is the name of a Secret in the advisor's namespace that holds the
 	// model API key under the key "api-key".

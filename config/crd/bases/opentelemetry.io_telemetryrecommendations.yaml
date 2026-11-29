@@ -297,6 +297,8 @@ spec:
                 - traces
                 type: string
               title:
+                maxLength: 120
+                pattern: ^[^\r\n]*$
                 type: string
               usedBy:
                 items:

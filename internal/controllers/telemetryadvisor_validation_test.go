@@ -4,8 +4,9 @@
 package controllers_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,8 +143,8 @@ func TestTelemetryAdvisor_DefaultsApplied(t *testing.T) {
 
 	got := &v1alpha1.TelemetryAdvisor{}
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: "default"}, got))
-	assert.Equal(t, int32(1), got.Spec.Sampling.Percent)
-	assert.Equal(t, 6*time.Hour, got.Spec.Sampling.Window.Duration)
+	assert.Equal(t, v1alpha1.DefaultAdvisorSamplingPercent, got.Spec.Sampling.Percent)
+	assert.Equal(t, v1alpha1.DefaultAdvisorSamplingWindow, got.Spec.Sampling.Window.Duration)
 	assert.Equal(t, "WARN", got.Spec.Protect.MinSeverity)
 	assert.Equal(t, []string{"(?i)(error|fail|panic|exception|fatal|warn)"}, got.Spec.Protect.BodyPatterns)
 	assert.Nil(t, got.Spec.Model)
@@ -165,6 +166,58 @@ func TestTelemetryAdvisor_ModelDefaultsApplied(t *testing.T) {
 	assert.Equal(t, "claude-sonnet-5-5", got.Spec.Model.Name)
 }
 
+func TestTelemetryAdvisor_TypedModelDefaultsApplied(t *testing.T) {
+	advisor := newTestTelemetryAdvisor("telemetryadvisor-typed-model-defaults")
+	advisor.Spec.Model.Protocol = ""
+	advisor.Spec.Model.Name = ""
+
+	require.NoError(t, createObject(t, advisor))
+
+	got := &v1alpha1.TelemetryAdvisor{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(advisor), got))
+	require.NotNil(t, got.Spec.Model)
+	assert.Equal(t, "anthropic", got.Spec.Model.Protocol)
+	assert.Equal(t, "claude-sonnet-5-5", got.Spec.Model.Name)
+}
+
+func TestTelemetryAdvisor_TypedZeroWindowHasEffectiveDefault(t *testing.T) {
+	advisor := newTestTelemetryAdvisor("telemetryadvisor-typed-zero-window")
+	require.Zero(t, advisor.Spec.Sampling.Window.Duration)
+
+	require.NoError(t, createObject(t, advisor))
+
+	got := &v1alpha1.TelemetryAdvisor{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(advisor), got))
+	// A typed client sends the unset window as "0s", so the API server's default does not fire.
+	assert.Zero(t, got.Spec.Sampling.Window.Duration)
+	assert.Equal(t, v1alpha1.DefaultAdvisorSamplingWindow, got.Spec.Sampling.EffectiveWindow())
+	assert.Equal(t, v1alpha1.DefaultAdvisorSamplingPercent, got.Spec.Sampling.Percent)
+	assert.Equal(t, v1alpha1.DefaultAdvisorSamplingPercent, got.Spec.Sampling.EffectivePercent())
+}
+
+func TestTelemetryAdvisor_RejectsBadWindow(t *testing.T) {
+	for i, window := range []string{"-1h", "1d"} {
+		t.Run(window, func(t *testing.T) {
+			name := fmt.Sprintf("telemetryadvisor-bad-window-%d", i)
+			requireInvalid(t, createUnstructuredTelemetryAdvisor(t, name, map[string]any{
+				"sampling": map[string]any{"window": window},
+			}), "spec.sampling.window")
+		})
+	}
+}
+
+func TestTelemetryAdvisor_AcceptsUnsignedWindows(t *testing.T) {
+	// "6h0m0s" is what a typed client sends back when it updates an advisor it has read.
+	for i, window := range []string{"0s", "6h0m0s", "1h30m", "1.5h", "500ms", "10µs"} {
+		t.Run(window, func(t *testing.T) {
+			name := fmt.Sprintf("telemetryadvisor-window-%d", i)
+			require.NoError(t, createUnstructuredTelemetryAdvisor(t, name, map[string]any{
+				"sampling": map[string]any{"window": window},
+			}))
+		})
+	}
+}
+
 func TestTelemetryAdvisor_RejectsBadProtocol(t *testing.T) {
 	advisor := newTestTelemetryAdvisor("telemetryadvisor-bad-protocol")
 	advisor.Spec.Model.Protocol = "gemini"
@@ -184,6 +237,20 @@ func TestTelemetryRecommendation_RejectsMoreThanThreeSamples(t *testing.T) {
 	rec.Spec.Evidence.Samples = append(rec.Spec.Evidence.Samples, "GET /healthz 200 3ms")
 
 	requireInvalid(t, createObject(t, rec), "spec.evidence.samples")
+}
+
+func TestTelemetryRecommendation_RejectsTitleWithNewline(t *testing.T) {
+	rec := newTestTelemetryRecommendation("telemetryrecommendation-title-newline")
+	rec.Spec.Title = "Health check logs\nSECOND LINE"
+
+	requireInvalid(t, createObject(t, rec), "spec.title")
+}
+
+func TestTelemetryRecommendation_RejectsTitleLongerThan120(t *testing.T) {
+	rec := newTestTelemetryRecommendation("telemetryrecommendation-title-long")
+	rec.Spec.Title = strings.Repeat("a", 121)
+
+	requireInvalid(t, createObject(t, rec), "spec.title")
 }
 
 func TestTelemetryRecommendation_PrinterColumnsAndValidSpec(t *testing.T) {

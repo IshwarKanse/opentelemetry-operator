@@ -53,8 +53,10 @@ type TelemetryRecommendationSpec struct {
 	// +kubebuilder:validation:Enum=logs;traces
 	Signal string `json:"signal"`
 
-	// Title is a short description of the finding.
+	// Title is a short, single-line description of the finding, at most 120 characters.
 	// +required
+	// +kubebuilder:validation:MaxLength=120
+	// +kubebuilder:validation:Pattern=`^[^\r\n]*$`
 	Title string `json:"title"`
 
 	// Explanation says, in plain words, what the finding is.
