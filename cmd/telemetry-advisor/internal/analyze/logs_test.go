@@ -395,7 +395,7 @@ func TestLogs_MatchPinsTheGroup(t *testing.T) {
 		{ResourceAttribute: "k8s.namespace.name", Exists: new(true), Negate: true},
 		{ResourceAttribute: "k8s.container.name", Exists: new(true), Negate: true},
 		{LogField: "severity_text", Exact: new("")},
-		{LogField: "body", Regex: new(`^tick .*?`)},
+		{LogField: "body", Regex: new(`^tick .*?\s*$`)},
 	}, f.Match)
 	assert.Equal(t, fingerprint(SignalLogs, "", "", false, "tick <*>"), f.Fingerprint)
 
@@ -409,7 +409,7 @@ func TestLogs_MatchPinsTheGroup(t *testing.T) {
 		{ResourceAttribute: "k8s.namespace.name", Exact: new("shop")},
 		{ResourceAttribute: "k8s.container.name", Exists: new(true), Negate: true},
 		{LogField: "severity_text", Regex: new("^(INFO)$"), CaseInsensitive: true},
-		{LogField: "body", Regex: new(`^tick .*?`)},
+		{LogField: "body", Regex: new(`^tick .*?\s*$`)},
 	}, findings[0].Match)
 }
 
@@ -432,8 +432,8 @@ func TestLogs_SeverityAllowlist(t *testing.T) {
 		allowlists[*f.Match[3].Regex] = f.Match[2]
 	}
 	assert.Equal(t, map[string]v1alpha1.Matcher{
-		`^processed order .*?`:               {LogField: "severity_text", Regex: new(`^(\(info\)|Debug|INFO|notice)$`), CaseInsensitive: true},
-		`^sent confirmation to customer .*?`: {LogField: "severity_text", Regex: new(`^(I|Information)$`), CaseInsensitive: true},
+		`^processed order .*?\s*$`:               {LogField: "severity_text", Regex: new(`^(\(info\)|Debug|INFO|notice)$`), CaseInsensitive: true},
+		`^sent confirmation to customer .*?\s*$`: {LogField: "severity_text", Regex: new(`^(I|Information)$`), CaseInsensitive: true},
 	}, allowlists)
 }
 
@@ -495,7 +495,7 @@ func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
 	for _, f := range findings {
 		regexes[*f.Match[len(f.Match)-1].Regex] = true
 	}
-	for _, want := range []string{`^connection to .*? closed`, `^processing request .*?`, `^tick .*?`} {
+	for _, want := range []string{`^connection to .*? closed\s*$`, `^processing request .*?\s*$`, `^tick .*?\s*$`} {
 		assert.True(t, regexes[want], "no finding %s in %v", want, regexes)
 	}
 	protected := 0
@@ -780,9 +780,9 @@ func TestLogs_StatusCodesStayApart(t *testing.T) {
 	for _, f := range findings {
 		byRegex[*f.Match[len(f.Match)-1].Regex] = f
 	}
-	require.Contains(t, byRegex, `^GET /x 200 .*? request .*?`)
-	require.Contains(t, byRegex, `^GET /x 500 .*? request .*?`)
-	ok, failed := byRegex[`^GET /x 200 .*? request .*?`], byRegex[`^GET /x 500 .*? request .*?`]
+	require.Contains(t, byRegex, `^GET /x 200 .*? request .*?\s*$`)
+	require.Contains(t, byRegex, `^GET /x 500 .*? request .*?\s*$`)
+	ok, failed := byRegex[`^GET /x 200 .*? request .*?\s*$`], byRegex[`^GET /x 500 .*? request .*?\s*$`]
 	assert.Equal(t, 40, ok.Records)
 	assert.Equal(t, 10, failed.Records)
 	assert.NotEqual(t, ok.Fingerprint, failed.Fingerprint)
@@ -800,6 +800,150 @@ func TestLogs_StatusCodesStayApart(t *testing.T) {
 	assert.Equal(t, int64(10), result.Kept, "the 500 lines")
 	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
 		assert.Equal(t, strings.HasPrefix(lr.Body().AsString(), "GET /x 200 "), matches(t, ok.Match, res, lr), lr.Body().AsString())
+	})
+}
+
+// replayDrops replays the policy of a finding, with the rules' exclusions and Keep none, on logs,
+// and returns what the processor dropped and kept.
+func replayDrops(t *testing.T, f Finding, logs plog.Logs, rules protect.Rules) (dropped, kept int64) {
+	t.Helper()
+	policy := v1alpha1.TelemetryPolicy{}
+	policy.Name = "finding-" + f.Fingerprint
+	policy.Spec.Policy = v1alpha1.PolicySpec{
+		ID:   f.Fingerprint,
+		Name: f.Title,
+		Log:  &v1alpha1.LogTarget{Match: append(slices.Clone(f.Match), rules.Exclusions(f.HasSeverity)...), Keep: "none"},
+	}
+	result := replay.Run(t.Context(), policy, intake.Sample{Logs: logs}, rules)
+	require.Empty(t, result.Message)
+	return result.Dropped, result.Kept
+}
+
+// bodyRegexOf returns the body regex of a finding.
+func bodyRegexOf(f Finding) string { return *f.Match[len(f.Match)-1].Regex }
+
+// linesOf returns logs of n records with the body line(i), in shop/api at INFO.
+func linesOf(n int, line func(i int) string) []rec {
+	return repeat(n, func(i int) rec {
+		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: line(i)}
+	})
+}
+
+func TestLogs_TrailingCodesStayApart(t *testing.T) {
+	// A code at the end of the line: the regex is anchored at the end too, so "code 1" does not
+	// select "code 137" (R73).
+	for _, tt := range []struct{ name, ok, other string }{
+		{name: "exit code", ok: "container exited with code 1", other: "container exited with code 137"},
+		{name: "gRPC code", ok: "finished call %d with code 1", other: "finished call %d with code 14"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			line := func(format string) func(int) string {
+				return func(i int) string {
+					if strings.Contains(format, "%d") {
+						return fmt.Sprintf(format, 100000+i)
+					}
+					return format
+				}
+			}
+			records := append(linesOf(80, line(tt.ok)), linesOf(20, line(tt.other))...)
+			logs := buildLogs(records...)
+			rules := defaultRules(t)
+
+			findings := Logs(logs, rules)
+
+			require.Len(t, findings, 2)
+			ok := findings[0]
+			assert.Equal(t, 80, ok.Records)
+			assert.True(t, strings.HasSuffix(bodyRegexOf(ok), ` 1\s*$`), bodyRegexOf(ok))
+			dropped, kept := replayDrops(t, ok, logs, rules)
+			assert.Equal(t, int64(80), dropped)
+			assert.Equal(t, int64(20), kept)
+		})
+	}
+}
+
+func TestLogs_ConstantCodesAreRestored(t *testing.T) {
+	// A number or hex value that is the same in every record of a cluster is put back in the
+	// template, so the policy does not select the other values (R74). Times, UUIDs and addresses
+	// stay wildcards.
+	for _, tt := range []struct {
+		name, line, regex, other string
+	}{
+		{name: "sqlstate", line: "query %d done sqlstate 00000", regex: `^query .*? done sqlstate 00000\s*$`, other: "query 100001 done sqlstate 23505"},
+		{name: "hresult", line: "call %d failed hr 0x00000000 ok", regex: `^call .*? failed hr 0x00000000 ok\s*$`, other: "call 100001 failed hr 0x80004005 ok"},
+		{name: "duration", line: "upstream %d answered in 500s", regex: `^upstream .*? answered in 500s\s*$`, other: "upstream 100001 answered in 12ms"},
+		{name: "constant date stays a wildcard", line: "job %d finished on 2026-11-29", regex: `^job .*? finished on .*?\s*$`},
+		{name: "constant UUID stays a wildcard", line: "job %d of 3f9a2c1b-7d4e-4f6a-9b8c-0d1e2f3a4b5c finished", regex: `^job .*? of .*? finished\s*$`},
+		{name: "constant address stays a wildcard", line: "job %d from 10.0.0.1:8080 finished", regex: `^job .*? from .*? finished\s*$`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := buildLogs(linesOf(40, func(i int) string { return fmt.Sprintf(tt.line, 100000+i) })...)
+
+			findings := Logs(logs, defaultRules(t))
+
+			require.Len(t, findings, 1)
+			assert.Equal(t, tt.regex, bodyRegexOf(findings[0]))
+			forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
+				assert.True(t, matches(t, findings[0].Match, res, lr), lr.Body().AsString())
+			})
+			if tt.other != "" {
+				assert.NotRegexp(t, tt.regex, tt.other)
+			}
+		})
+	}
+
+	// A value that differs within the cluster stays a wildcard.
+	logs := buildLogs(linesOf(40, func(i int) string { return fmt.Sprintf("query %d done sqlstate %05d", 100000+i, i%2*23505) })...)
+	findings := Logs(logs, defaultRules(t))
+	require.Len(t, findings, 1)
+	assert.Equal(t, `^query .*? done sqlstate .*?\s*$`, bodyRegexOf(findings[0]))
+}
+
+func TestLogs_KeyValueStatusStaysApart(t *testing.T) {
+	// logfmt: a small-integer value stays literal and apart, a variable value is masked after its
+	// key (R75).
+	records := append(
+		linesOf(80, func(i int) string { return fmt.Sprintf("method=GET path=/x status=200 took=%dus", 1000+i) }),
+		linesOf(20, func(i int) string { return fmt.Sprintf("method=GET path=/x status=500 took=%dus", 1000+i) })...)
+	logs := buildLogs(records...)
+	rules := defaultRules(t)
+
+	findings := Logs(logs, rules)
+
+	require.Len(t, findings, 2)
+	ok, failed := findings[0], findings[1]
+	assert.Equal(t, `^method=GET path=/x status=200 took=.*?\s*$`, bodyRegexOf(ok))
+	assert.Equal(t, `^method=GET path=/x status=500 took=.*?\s*$`, bodyRegexOf(failed))
+	assert.Equal(t, 80, ok.Records)
+	assert.Equal(t, 20, failed.Records)
+	assert.Equal(t, fingerprint(SignalLogs, "shop", "api", true, "method=GET path=/x status=200 took=<*>"), ok.Fingerprint)
+	dropped, kept := replayDrops(t, ok, logs, rules)
+	assert.Equal(t, int64(80), dropped)
+	assert.Equal(t, int64(20), kept, "every status=500 line is kept")
+}
+
+func TestLogs_WhitespaceTokenIsNotMasked(t *testing.T) {
+	// Only an empty token is masked: a token of blanks, here a line break, stays literal.
+	logs := buildLogs(linesOf(50, func(i int) string { return fmt.Sprintf("multi line %d \n continued here", 100000+i) })...)
+
+	findings := Logs(logs, defaultRules(t))
+
+	require.Len(t, findings, 1)
+	assert.Equal(t, "^multi line .*? \n continued here\\s*$", bodyRegexOf(findings[0]))
+	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
+		assert.True(t, matches(t, findings[0].Match, res, lr), lr.Body().AsString())
+	})
+}
+
+func TestLogs_TrailingBlanksStillVerify(t *testing.T) {
+	// The end anchor allows the trailing blanks that Drain trims, such as a final line break.
+	logs := buildLogs(linesOf(30, func(i int) string { return fmt.Sprintf("tick %d\n", 100000+i) })...)
+
+	findings := Logs(logs, defaultRules(t))
+
+	require.Len(t, findings, 1)
+	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
+		assert.True(t, matches(t, findings[0].Match, res, lr))
 	})
 }
 
@@ -837,8 +981,8 @@ func TestLogs_StableFingerprintAcrossPasses(t *testing.T) {
 		regexes = append(regexes, *f.Match[len(f.Match)-1].Regex)
 	}
 	assert.ElementsMatch(t, []string{
-		`^.*? reconciled object .*? from .*? in .*? \(gen .*?`,
-		`^.*? request done \{"id": .*? "took": .*? "at": .*?`,
+		`^.*? reconciled object .*? from .*? in .*? \(gen .*?\s*$`,
+		`^.*? request done \{"id": .*? "took": .*? "at": .*?\s*$`,
 	}, regexes)
 }
 
@@ -853,7 +997,7 @@ func TestLogs_QuotedJSONFragmentVerifies(t *testing.T) {
 	require.Len(t, findings, 1)
 	f := findings[0]
 	assert.Equal(t, 30, f.Records)
-	assert.Equal(t, `^request done \{"id": .*? "took": .*? "at": .*? "path": "/api/v1/orders"\}`, *f.Match[len(f.Match)-1].Regex)
+	assert.Equal(t, `^request done \{"id": .*? "took": .*? "at": .*? "path": "/api/v1/orders"\}\s*$`, *f.Match[len(f.Match)-1].Regex)
 	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
 		assert.True(t, matches(t, f.Match, res, lr), lr.Body().AsString())
 	})
@@ -893,7 +1037,7 @@ func TestLogs_AllMaskedLinesCountButMakeNoFinding(t *testing.T) {
 	findings := Logs(buildLogs(records...), defaultRules(t))
 
 	require.Len(t, findings, 1)
-	assert.Equal(t, `^tick .*?`, *findings[0].Match[len(findings[0].Match)-1].Regex)
+	assert.Equal(t, `^tick .*?\s*$`, *findings[0].Match[len(findings[0].Match)-1].Regex)
 	// 30 of the group's 60 records: not more than half.
 	assert.Equal(t, KindPattern, findings[0].Kind)
 }

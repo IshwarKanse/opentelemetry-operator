@@ -96,9 +96,14 @@ type logGroup struct {
 // logCluster is what a Drain cluster of a group holds.
 type logCluster struct {
 	cluster *drain.LogCluster
-	// shape is the layout of the cluster's records: which tokens are masked, which are small
-	// integers and their values, and which are Drain's.
-	shape   []slot
+	// shape is the layout of the cluster's records: which tokens are masked, which are fixed and
+	// their values, and which are Drain's.
+	shape []slot
+	// constants holds, at each masked position whose value is restorable (valueClass), the value
+	// while it is the same in every record of the cluster, and "" otherwise (R74).
+	constants []string
+	// regex is the body regex of a pattern (patterns).
+	regex   string
 	records int
 	// debugRecords is how many of the records are DEBUG or TRACE.
 	debugRecords int
@@ -112,8 +117,9 @@ type logCluster struct {
 
 // slot is a position of a record's tokens in a layout.
 type slot struct {
-	kind  slotKind
-	value string // the token, for a small integer
+	kind slotKind
+	// value is the token of a fixed slot, or the key, with its "=" or ":", of a key-masked one.
+	value string
 }
 
 type slotKind byte
@@ -123,8 +129,12 @@ const (
 	drainSlot slotKind = iota + 1
 	// maskedSlot is a token masked as variable: a wildcard of the template.
 	maskedSlot
-	// fixedSlot is a small integer: the same value in every record of the layout.
+	// fixedSlot is a small integer, or a key=value token with a small-integer value: the same
+	// value in every record of the layout.
 	fixedSlot
+	// keyMaskedSlot is a key=value or key:value token whose value is masked: the key, then a
+	// wildcard (R75).
+	keyMaskedSlot
 )
 
 // sample is a sample text and the position of its record among those the group analyzed.
@@ -202,25 +212,26 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 	return findings
 }
 
-// add clusters a record of the group. A record with no token for Drain, only masked tokens and
-// small integers, counts in the group but in no cluster: its template would describe nothing
-// but a few numbers.
+// add clusters a record of the group. A record with no token for Drain, only masked and fixed
+// ones, counts in the group but in no cluster: its template would describe nothing but a few
+// numbers and keys.
 func (g *logGroup) add(body, severityText string, size int64) {
 	g.records++
-	tokens, masked := maskTokens(body)
+	tokens := splitTokens(body)
 	shape := make([]slot, len(tokens))
+	classes := make([]valueClass, len(tokens))
 	var skeleton []string
 	var layout strings.Builder
 	for i, token := range tokens {
-		switch {
-		case masked[i]:
-			shape[i] = slot{kind: maskedSlot}
+		shape[i], classes[i] = classify(token)
+		switch shape[i].kind {
+		case maskedSlot:
 			layout.WriteByte('m')
-		case isSmallInteger(token):
-			shape[i] = slot{kind: fixedSlot, value: token}
+		case keyMaskedSlot:
+			layout.WriteString("\x01" + shape[i].value + "\x01")
+		case fixedSlot:
 			layout.WriteString("\x00" + token + "\x00")
-		default:
-			shape[i] = slot{kind: drainSlot}
+		case drainSlot:
 			layout.WriteByte('d')
 			skeleton = append(skeleton, token)
 		}
@@ -236,9 +247,20 @@ func (g *logGroup) add(body, severityText string, size int64) {
 	cluster := d.Train(strings.Join(skeleton, " "))
 	c, ok := g.clusters[cluster]
 	if !ok {
-		c = &logCluster{cluster: cluster, shape: shape, severityTexts: map[string]string{}}
+		c = &logCluster{cluster: cluster, shape: shape, constants: make([]string, len(tokens)), severityTexts: map[string]string{}}
+		for i, class := range classes {
+			if class.restorable() {
+				c.constants[i] = tokens[i]
+			}
+		}
 		g.clusters[cluster] = c
 		g.order = append(g.order, c)
+	} else {
+		for i, constant := range c.constants {
+			if constant != "" && tokens[i] != constant {
+				c.constants[i] = ""
+			}
+		}
 	}
 	c.records++
 	if isDebugSeverity(severityText) {
@@ -256,34 +278,34 @@ func (g *logGroup) add(body, severityText string, size int64) {
 	}
 }
 
-// template returns the template of the cluster's records: Drain's template of their tokens, with
-// a wildcard at each masked position and the value of each small integer. It returns false when
-// Drain's template does not have one token per position of Drain's, as when Drain trimmed a token
-// of blanks away.
-func (c *logCluster) template() (string, bool) {
+// template returns the parts of the template of the cluster's records: Drain's template of their
+// tokens, with a wildcard at each masked position (after its key for a key=value token) unless
+// the value is a restorable constant, which stays (R74), and the value of each fixed slot. It
+// returns false when Drain's template does not have one token per position of Drain's, as when
+// Drain trimmed a token of blanks away.
+func (c *logCluster) template() ([]templatePart, bool) {
 	literals := strings.Split(clusterTemplate(c.cluster), " ")
-	tokens := make([]string, len(c.shape))
+	parts := make([]templatePart, len(c.shape))
 	next := 0
 	for i, slot := range c.shape {
-		switch slot.kind {
-		case maskedSlot:
-			tokens[i] = wildcard
-			continue
-		case fixedSlot:
-			tokens[i] = slot.value
-			continue
-		case drainSlot:
+		switch {
+		case (slot.kind == maskedSlot || slot.kind == keyMaskedSlot) && c.constants[i] != "":
+			parts[i] = fixedPart(c.constants[i])
+		case slot.kind == maskedSlot:
+			parts[i] = wildcardPart()
+		case slot.kind == keyMaskedSlot:
+			parts[i] = prefixedPart(slot.value)
+		case slot.kind == fixedSlot:
+			parts[i] = fixedPart(slot.value)
+		default:
+			if next == len(literals) {
+				return nil, false
+			}
+			parts[i] = drainPart(literals[next])
+			next++
 		}
-		if next == len(literals) {
-			return "", false
-		}
-		tokens[i] = literals[next]
-		next++
 	}
-	if next != len(literals) {
-		return "", false
-	}
-	return strings.Join(tokens, " "), true
+	return parts, next == len(literals)
 }
 
 // absorb adds the records of another cluster with the same template to c.
@@ -307,14 +329,19 @@ func (c *logCluster) absorb(other *logCluster) {
 func (g *logGroup) patterns() (templates []string, byTemplate map[string]*logCluster) {
 	byTemplate = map[string]*logCluster{}
 	for _, c := range g.order {
-		template, ok := c.template()
+		parts, ok := c.template()
 		if !ok {
 			logger.V(1).Info("skipped a log pattern whose template does not fit its layout", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", clusterTemplate(c.cluster))
 			continue
 		}
+		template, regex, literal := joinParts(parts)
+		if !literal {
+			logger.V(1).Info("skipped a log pattern without a literal token", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template)
+			continue
+		}
 		p, ok := byTemplate[template]
 		if !ok {
-			p = &logCluster{severityTexts: map[string]string{}}
+			p = &logCluster{regex: regex, severityTexts: map[string]string{}}
 			byTemplate[template] = p
 			templates = append(templates, template)
 		}
@@ -340,11 +367,7 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 		if share < minSharePercent {
 			continue
 		}
-		pattern, ok := bodyRegex(template)
-		if !ok {
-			logger.V(1).Info("skipped a log pattern without a literal token", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template)
-			continue
-		}
+		pattern := c.regex
 		// Drain trims and splits on single spaces, so a template need not match its records from
 		// the start (leading blanks), and a wildcard does not span a line break: such a pattern
 		// would make a wrong finding.

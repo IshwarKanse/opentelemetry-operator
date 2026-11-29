@@ -29,33 +29,48 @@ func TestFingerprint(t *testing.T) {
 	assert.NotEqual(t, got, fingerprint(SignalLogs, "shop", "api", false, "GET <*> 200"))
 }
 
-func TestBodyRegex(t *testing.T) {
+func TestJoinParts(t *testing.T) {
+	drainParts := func(template string) []templatePart {
+		var parts []templatePart
+		for token := range strings.SplitSeq(template, " ") {
+			parts = append(parts, drainPart(token))
+		}
+		return parts
+	}
 	tests := []struct {
+		name     string
+		parts    []templatePart
 		template string
 		regex    string
 		matches  []string
 		misses   []string
 	}{
 		{
+			name:     "probe",
+			parts:    drainParts("GET /healthz 200 <*> kube-probe/1.31"),
 			template: "GET /healthz 200 <*> kube-probe/1.31",
-			regex:    `^GET /healthz 200 .*? kube-probe/1\.31`,
-			matches:  []string{"GET /healthz 200 0.001s kube-probe/1.31", "GET /healthz 200 0.001s kube-probe/1.31 extra"},
-			misses:   []string{"GET /healthz 200 0.001s kube-probe/1x31", " GET /healthz 200 0.001s kube-probe/1.31", "GET /readyz 200 0.001s kube-probe/1.31"},
+			regex:    `^GET /healthz 200 .*? kube-probe/1\.31\s*$`,
+			matches:  []string{"GET /healthz 200 0.001s kube-probe/1.31", "GET /healthz 200 0.001s kube-probe/1.31\n"},
+			misses:   []string{"GET /healthz 200 0.001s kube-probe/1.31 extra", "GET /healthz 200 0.001s kube-probe/1x31", " GET /healthz 200 0.001s kube-probe/1.31", "GET /readyz 200 0.001s kube-probe/1.31"},
 		},
 		{
-			// A wildcard is a whole token; "<*>" inside a token is literal.
-			template: "<*> failed: (code=7) [retry] $1 * ? <*>x <*>",
-			regex:    `^.*? failed: \(code=7\) \[retry\] \$1 \* \? <\*>x .*?`,
-			matches:  []string{"sync failed: (code=7) [retry] $1 * ? <*>x now"},
-			misses:   []string{"sync failed: code=7 [retry] $1 * ? <*>x now", "sync failed: (code=7) [retry] $1 * ? yx now"},
+			// A wildcard is a whole token; "<*>" inside a Drain token is literal. A key masked
+			// after its key keeps the key.
+			name:     "escapes and keys",
+			parts:    append(drainParts("<*> failed: (code=7) [retry] $1 * ? <*>x"), prefixedPart("took="), fixedPart("status=500")),
+			template: "<*> failed: (code=7) [retry] $1 * ? <*>x took=<*> status=500",
+			regex:    `^.*? failed: \(code=7\) \[retry\] \$1 \* \? <\*>x took=.*? status=500\s*$`,
+			matches:  []string{"sync failed: (code=7) [retry] $1 * ? <*>x took=12ms status=500"},
+			misses:   []string{"sync failed: code=7 [retry] $1 * ? <*>x took=12ms status=500", "sync failed: (code=7) [retry] $1 * ? <*>x took=12ms status=5000"},
 		},
 	}
 	for _, tt := range tests {
-		t.Run(tt.template, func(t *testing.T) {
-			got, ok := bodyRegex(tt.template)
+		t.Run(tt.name, func(t *testing.T) {
+			template, regex, ok := joinParts(tt.parts)
 			require.True(t, ok)
-			assert.Equal(t, tt.regex, got)
-			re := regexp.MustCompile(got)
+			assert.Equal(t, tt.template, template)
+			assert.Equal(t, tt.regex, regex)
+			re := regexp.MustCompile(regex)
 			for _, body := range tt.matches {
 				assert.True(t, re.MatchString(body), body)
 			}
@@ -66,12 +81,20 @@ func TestBodyRegex(t *testing.T) {
 	}
 }
 
-func TestBodyRegex_NoLiteral(t *testing.T) {
+func TestJoinParts_NoLiteral(t *testing.T) {
 	// A template of wildcards alone would select nearly every record of its container.
-	for _, template := range []string{"", "<*>", "<*> <*>", " "} {
-		_, ok := bodyRegex(template)
-		assert.False(t, ok, "%q", template)
+	for _, parts := range [][]templatePart{
+		{drainPart("")},
+		{wildcardPart()},
+		{wildcardPart(), drainPart("<*>")},
+		{drainPart(""), drainPart("")},
+	} {
+		_, _, ok := joinParts(parts)
+		assert.False(t, ok, "%v", parts)
 	}
+	// A key is literal.
+	_, _, ok := joinParts([]templatePart{wildcardPart(), prefixedPart("ts=")})
+	assert.True(t, ok)
 }
 
 func TestSampleText(t *testing.T) {

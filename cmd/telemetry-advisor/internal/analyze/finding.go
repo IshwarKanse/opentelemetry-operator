@@ -92,23 +92,49 @@ func fingerprint(signal, namespace, container string, hasSeverityText bool, temp
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// bodyRegex returns the regex that matches the bodies of a Drain template: anchored at the start,
-// with the literal tokens escaped and each wildcard as ".*?", joined by single spaces as Drain
-// splits them. It returns false for a template without a literal token, whose regex would match
-// nearly any body.
-func bodyRegex(template string) (string, bool) {
-	tokens := strings.Split(template, " ")
-	parts := make([]string, len(tokens))
-	literal := false
-	for i, token := range tokens {
-		if token == wildcard {
-			parts[i] = ".*?"
-			continue
-		}
-		parts[i] = regexp.QuoteMeta(token)
-		literal = literal || token != ""
+// templatePart is a token of a template: its text, in the template and the fingerprint, and its
+// regex.
+type templatePart struct {
+	text, regex string
+	// literal is true when the part has literal text, which the regex requires.
+	literal bool
+}
+
+// wildcardPart is a token that varies: ".*?".
+func wildcardPart() templatePart {
+	return templatePart{text: wildcard, regex: ".*?"}
+}
+
+// fixedPart is a token that is the same in every record.
+func fixedPart(token string) templatePart {
+	return templatePart{text: token, regex: regexp.QuoteMeta(token), literal: token != ""}
+}
+
+// prefixedPart is a key=value or key:value token whose value varies: the key, then ".*?".
+func prefixedPart(key string) templatePart {
+	return templatePart{text: key + wildcard, regex: regexp.QuoteMeta(key) + ".*?", literal: true}
+}
+
+// drainPart is a token of a Drain template: a wildcard when Drain made it one, else literal.
+func drainPart(token string) templatePart {
+	if token == wildcard {
+		return wildcardPart()
 	}
-	return "^" + strings.Join(parts, " "), literal
+	return fixedPart(token)
+}
+
+// joinParts returns the template of parts, joined by single spaces as Drain splits a body, and
+// its regex: anchored at the start, and at the end (R73), where it allows the blanks that Drain
+// trims, such as a final line break; so a trailing "code 1" does not select "code 137". It
+// returns false when no part has literal text: such a regex would match nearly any body.
+func joinParts(parts []templatePart) (template, regex string, ok bool) {
+	texts := make([]string, len(parts))
+	regexes := make([]string, len(parts))
+	for i, part := range parts {
+		texts[i], regexes[i] = part.text, part.regex
+		ok = ok || part.literal
+	}
+	return strings.Join(texts, " "), "^" + strings.Join(regexes, " ") + `\s*$`, ok
 }
 
 // sampleText returns body cut to maxSampleRunes characters.

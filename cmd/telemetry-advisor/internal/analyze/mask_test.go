@@ -44,13 +44,52 @@ func TestIsVariable(t *testing.T) {
 	}
 }
 
-func TestMaskTokens(t *testing.T) {
-	tokens, masked := maskTokens("  2026-11-29T10:00:00Z GET /healthz 200  0.003s kube-probe/1.31 ")
+func TestSplitTokens(t *testing.T) {
+	// As Drain splits: trimmed, on single spaces.
+	assert.Equal(t, []string{"2026-11-29T10:00:00Z", "GET", "", "/healthz", "\t", "200"}, splitTokens("  2026-11-29T10:00:00Z GET  /healthz \t 200 \n"))
+}
 
-	// Split as Drain splits: trimmed, on single spaces; an empty token is masked, as .*? matches
-	// it.
-	assert.Equal(t, []string{"2026-11-29T10:00:00Z", "GET", "/healthz", "200", "", "0.003s", "kube-probe/1.31"}, tokens)
-	assert.Equal(t, []bool{true, false, false, false, true, true, false}, masked)
+func TestClassify(t *testing.T) {
+	for _, tt := range []struct {
+		token string
+		slot  slot
+		class valueClass
+	}{
+		{token: "", slot: slot{kind: maskedSlot}},
+		{token: "2026-11-29T10:00:00Z", slot: slot{kind: maskedSlot}, class: timeClass},
+		{token: "10:00:00.123", slot: slot{kind: maskedSlot}, class: timeClass},
+		{token: "3f9a2c1b-7d4e-4f6a-9b8c-0d1e2f3a4b5c", slot: slot{kind: maskedSlot}, class: uuidClass},
+		{token: "10.0.0.1:8080", slot: slot{kind: maskedSlot}, class: addressClass},
+		{token: "fe80::1", slot: slot{kind: maskedSlot}, class: addressClass},
+		{token: "0x80004005", slot: slot{kind: maskedSlot}, class: hexClass},
+		{token: "00000", slot: slot{kind: maskedSlot}, class: numberClass},
+		{token: "500s", slot: slot{kind: maskedSlot}, class: numberClass},
+		{token: "200", slot: slot{kind: fixedSlot, value: "200"}},
+		{token: "status=200", slot: slot{kind: fixedSlot, value: "status=200"}},
+		{token: "code:14", slot: slot{kind: fixedSlot, value: "code:14"}},
+		{token: "took=1234us", slot: slot{kind: keyMaskedSlot, value: "took="}, class: numberClass},
+		{token: "ts=2026-11-29T10:00:00Z", slot: slot{kind: keyMaskedSlot, value: "ts="}, class: timeClass},
+		{token: "host:8080", slot: slot{kind: keyMaskedSlot, value: "host:"}, class: numberClass},
+		{token: "trace_id=4bf92f3577b34da6a3ce929d0e0e4736", slot: slot{kind: keyMaskedSlot, value: "trace_id="}, class: hexClass},
+		{token: "method=GET", slot: slot{kind: drainSlot}},
+		{token: "user=bob", slot: slot{kind: drainSlot}},
+		{token: "http://example.com/x", slot: slot{kind: drainSlot}},
+		{token: "\t", slot: slot{kind: drainSlot}},
+		{token: "GET", slot: slot{kind: drainSlot}},
+	} {
+		got, class := classify(tt.token)
+		assert.Equal(t, tt.slot, got, "%q", tt.token)
+		assert.Equal(t, tt.class, class, "%q", tt.token)
+	}
+}
+
+func TestValueClassRestorable(t *testing.T) {
+	for class, want := range map[valueClass]bool{
+		notVariable: false, timeClass: false, uuidClass: false, addressClass: false,
+		hexClass: true, numberClass: true,
+	} {
+		assert.Equal(t, want, class.restorable(), "class %d", class)
+	}
 }
 
 func TestIsSmallInteger(t *testing.T) {
