@@ -101,7 +101,9 @@ type TelemetryRecommendationSpec struct {
 
 // RecEvidence is what the advisor measured for a finding.
 type RecEvidence struct {
-	// SharePercent is the finding's share of the sampled records of its signal, from 0 to 100.
+	// SharePercent is the finding's share of the sampled bytes of its signal, from 0 to 100:
+	// the OTLP size of the finding's sampled records over that of all the sampled records of the
+	// signal, protected ones included, rounded down.
 	// +required
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100

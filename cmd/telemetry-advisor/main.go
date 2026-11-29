@@ -5,7 +5,8 @@
 // collectors that a TelemetryAdvisor selects. The operator runs it, one Deployment per
 // TelemetryAdvisor, and the collectors' tap sends to it over OTLP/gRPC.
 //
-// This is a skeleton: it counts what it receives from each collector and logs the counts.
+// For now it keeps a window of what it receives from each collector and logs how much it has
+// received; the analysis comes later.
 package main
 
 import (
@@ -22,7 +23,11 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/spf13/pflag"
 	"google.golang.org/grpc"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/intake"
 )
 
 const (
@@ -56,6 +61,8 @@ func advisorMain(args []string) int {
 		return 2
 	}
 	logger := zap.New(zap.UseFlagOptions(&opts.zap))
+	// The analysis logs through controller-runtime's logger.
+	ctrllog.SetLogger(logger)
 	logger.Info("starting the telemetry advisor",
 		"namespace", opts.namespace,
 		"advisor", opts.advisor,
@@ -110,13 +117,17 @@ func run(ctx context.Context, opts options, logger logr.Logger) error {
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", opts.listen, err)
 	}
-	return serve(ctx, lis, newCounter(), logger, reportInterval)
+	// The advisor has no Kubernetes client yet to read its TelemetryAdvisor, so the store keeps
+	// the default window; the analysis loop will set spec.sampling's EffectiveWindow.
+	store := intake.NewStore(v1alpha1.AdvisorSampling{}.EffectiveWindow())
+	return serve(ctx, lis, intake.NewReceiver(store, logger), logger, reportInterval)
 }
 
-// serve receives OTLP on lis, counting what each collector sends into c, and logs the counts
-// every reportEvery and once more when it stops. It stops when ctx is done, and returns nil then.
-func serve(ctx context.Context, lis net.Listener, c *counter, logger logr.Logger, reportEvery time.Duration) error {
-	server := newGRPCServer(c)
+// serve receives OTLP on lis into receiver, and logs what each collector has sent every
+// reportEvery and once more when it stops. It stops when ctx is done, and returns nil then.
+func serve(ctx context.Context, lis net.Listener, receiver *intake.Receiver, logger logr.Logger, reportEvery time.Duration) error {
+	server := grpc.NewServer()
+	receiver.Register(server)
 	served := make(chan error, 1)
 	go func() {
 		served <- server.Serve(lis)
@@ -128,12 +139,12 @@ func serve(ctx context.Context, lis net.Listener, c *counter, logger logr.Logger
 	for {
 		select {
 		case <-ticker.C:
-			c.report(logger)
+			receiver.Report(logger)
 		case err := <-served:
 			return fmt.Errorf("the OTLP receiver stopped: %w", err)
 		case <-ctx.Done():
 			stopServer(server)
-			c.report(logger)
+			receiver.Report(logger)
 			return nil
 		}
 	}
