@@ -5,6 +5,7 @@ package controllers_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -66,14 +67,27 @@ func TestTelemetryAdvisorReconciler_CreatesWorkload(t *testing.T) {
 		assertAdvisorReady(c, a, metav1.ConditionFalse, "DeploymentUnavailable")
 	})
 
-	// The advisor's status write requeues it; an unchanged status is not written again.
-	require.Never(t, func() bool {
-		latest := &v1alpha1.TelemetryAdvisor{}
-		if err := k8sClient.Get(context.Background(), client.ObjectKeyFromObject(advisor), latest); err != nil {
-			return true
+	// The advisor's status write requeues it, and so does each write to an object it owns; the
+	// requeues settle because neither an unchanged status nor an unchanged object is written again.
+	watched := append([]client.Object{&v1alpha1.TelemetryAdvisor{ObjectMeta: metav1.ObjectMeta{Name: "advisor"}}}, objects...)
+	resourceVersions := func() (map[string]string, error) {
+		versions := map[string]string{}
+		for _, obj := range watched {
+			key := client.ObjectKey{Namespace: ns, Name: obj.GetName()}
+			if err := k8sClient.Get(context.Background(), key, obj); err != nil {
+				return nil, err
+			}
+			versions[fmt.Sprintf("%T", obj)] = obj.GetResourceVersion()
 		}
-		return latest.ResourceVersion != got.ResourceVersion
-	}, 3*time.Second, policyTestInterval, "the advisor was written again")
+		return versions, nil
+	}
+	settled, err := resourceVersions()
+	require.NoError(t, err)
+	assert.Equal(t, got.ResourceVersion, settled["*v1alpha1.TelemetryAdvisor"])
+	require.Never(t, func() bool {
+		versions, err := resourceVersions()
+		return err != nil || !assert.ObjectsAreEqual(settled, versions)
+	}, 3*time.Second, policyTestInterval, "the advisor or an object it owns was written again")
 }
 
 func TestTelemetryAdvisorReconciler_ReadyWhenDeploymentAvailable(t *testing.T) {

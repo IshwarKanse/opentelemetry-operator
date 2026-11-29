@@ -84,7 +84,7 @@ func parseFlags(args []string) (options, error) {
 	flags.StringVar(&opts.advisor, "advisor", "", "The name of the TelemetryAdvisor.")
 	flags.StringVar(&opts.listen, "listen", ":4317", "The address on which to receive OTLP over gRPC.")
 	flags.DurationVar(&opts.interval, "interval", 10*time.Minute, "How often to analyze the received telemetry.")
-	flags.StringVar(&opts.kubeconfig, "kubeconfig", "", "Path to a kubeconfig file, to run outside a cluster. In a cluster, the in-cluster configuration is used.")
+	flags.StringVar(&opts.kubeconfig, "kubeconfig", "", "Path to a kubeconfig file, to run the advisor outside a cluster.")
 	flags.StringVar(&opts.modelKeyFile, "model-key-file", "", "Path to a file that holds the model API key.")
 	zapFlags := goflag.NewFlagSet("zap", goflag.ContinueOnError)
 	opts.zap.BindFlags(zapFlags)
