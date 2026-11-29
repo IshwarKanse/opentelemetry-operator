@@ -62,6 +62,13 @@ var (
 		featuregate.WithRegisterDescription("enables the ClusterObservability controller for managed observability deployment"),
 		featuregate.WithRegisterFromVersion("v0.134.0"),
 	)
+	// EnableTelemetryPolicy is the feature gate that enables the TelemetryPolicy controller.
+	EnableTelemetryPolicy = featuregate.GlobalRegistry().MustRegister(
+		"operator.telemetrypolicy",
+		featuregate.StageAlpha,
+		featuregate.WithRegisterDescription("enables the TelemetryPolicy controller, which applies telemetry policies to the configuration of the collectors they select"),
+		featuregate.WithRegisterFromVersion("v0.165.0"),
+	)
 	// UseCollectorDefaultTelemetryShape, when enabled (stable, always on), makes
 	// the operator-injected Prometheus telemetry reader use collector defaults
 	// for without_type_suffix, without_units, and without_scope_info — metric

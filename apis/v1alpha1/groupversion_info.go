@@ -36,6 +36,8 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&TargetAllocatorList{},
 		&ClusterObservability{},
 		&ClusterObservabilityList{},
+		&TelemetryPolicy{},
+		&TelemetryPolicyList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
