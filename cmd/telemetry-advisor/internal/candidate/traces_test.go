@@ -37,7 +37,7 @@ func TestPolicy_Trace(t *testing.T) {
 
 	p := Policy(f, "gw", "observability", r)
 
-	assert.Equal(t, "advisor-abcdef012345", p.Name)
+	assert.Equal(t, "advisor-gw-abcdef012345", p.Name)
 	assert.Equal(t, "observability", p.Namespace)
 	assert.Equal(t, v1alpha1.GroupVersion.String(), p.APIVersion)
 	assert.Equal(t, "TelemetryPolicy", p.Kind)
@@ -121,7 +121,7 @@ func TestManifest_TraceFindingPassesTheCRDValidation(t *testing.T) {
 	require.Len(t, findings, 1)
 	require.Equal(t, analyze.KindScrape, findings[0].Kind)
 
-	manifest, err := Manifest(Policy(findings[0], "gw", "observability", r), "advisor-"+findings[0].Fingerprint)
+	manifest, err := Manifest(Policy(findings[0], "gw", "observability", r), "gw-"+findings[0].Fingerprint)
 	require.NoError(t, err)
 
 	assert.Empty(t, v.validate(t, manifest), manifest)

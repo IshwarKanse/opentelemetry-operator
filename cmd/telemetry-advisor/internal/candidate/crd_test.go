@@ -96,9 +96,12 @@ func TestManifest_ProbeFixturePassesTheCRDValidation(t *testing.T) {
 	r := rules(t, v1alpha1.AdvisorProtect{})
 	finding := fixtureProbeFinding(t, r)
 
-	manifest, err := Manifest(Policy(finding, "gw", "observability", r), "advisor-"+finding.Fingerprint)
+	p := Policy(finding, "gw", "observability", r)
+	require.Equal(t, "advisor-gw-"+finding.Fingerprint, p.Name)
+	manifest, err := Manifest(p, "gw-"+finding.Fingerprint)
 	require.NoError(t, err)
 
+	assert.Contains(t, manifest, "name: advisor-gw-"+finding.Fingerprint+"\n")
 	assert.Empty(t, v.validate(t, manifest), manifest)
 }
 

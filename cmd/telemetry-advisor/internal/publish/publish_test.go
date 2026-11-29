@@ -226,9 +226,9 @@ func TestSync_CreatesRankedTopTwenty(t *testing.T) {
 	assert.Equal(t, int32(1), rec.Spec.Evidence.SamplePercent)
 	assert.Len(t, rec.Spec.Evidence.Samples, 2)
 	assert.Equal(t, v1alpha1.RecReplay{RecordsIn: 1000, RecordsDropped: 600, RecordsKept: 400, EngineVersion: "0.166.0"}, rec.Spec.Replay)
-	assert.Equal(t, "advisor-"+fingerprint(25), rec.Spec.Policy.ID)
+	assert.Equal(t, "advisor-"+testCollector+"-"+fingerprint(25), rec.Spec.Policy.ID)
 	assert.Contains(t, rec.Spec.Manifest, v1alpha1.AdvisorAnnotationRecommendation+": "+rec.Name)
-	assert.Contains(t, rec.Spec.RenderedConfig, "filter/policy-"+telemetrypolicy.ProcessorSuffix("advisor-"+fingerprint(25))+":")
+	assert.Contains(t, rec.Spec.RenderedConfig, "filter/policy-"+telemetrypolicy.ProcessorSuffix("advisor-"+testCollector+"-"+fingerprint(25))+":")
 	assert.Equal(t, v1alpha1.RecommendationStateProposed, rec.Status.State)
 }
 

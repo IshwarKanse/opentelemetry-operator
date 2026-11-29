@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
@@ -23,14 +25,18 @@ const (
 	kind = "TelemetryPolicy"
 	// namePrefix starts the name of every policy the advisor proposes.
 	namePrefix = "advisor-"
+	// fallbackCollectorPart stands for a collector name of which no character is usable in a
+	// policy name, so that the policy name never becomes advisor-<fingerprint>, the name of the
+	// console's policy for all collectors.
+	fallbackCollectorPart = "collector"
 	// maxMatchers is the most matchers the TelemetryPolicy CRD allows in a log target.
 	maxMatchers = 32
 )
 
 // Policy returns the policy that drops the records of a log finding from a collector in a
 // namespace, and keeps the records that the protection rules protect. It is named
-// advisor-<fingerprint>, targets the collector by name, and matches the finding's matchers
-// followed by the exclusions of the rules.
+// advisor-<collector>-<fingerprint> (see policyName), targets the collector by name, and
+// matches the finding's matchers followed by the exclusions of the rules.
 //
 // For a trace finding, the policy drops the spans that the finding's matchers select (keep
 // percentage 0), except those of the protected namespaces. It carries no other exclusions: no
@@ -40,7 +46,7 @@ func Policy(f analyze.Finding, collector, namespace string, r protect.Rules) v1a
 	if f.Signal == analyze.SignalTraces {
 		return tracePolicy(f, collector, namespace, r)
 	}
-	name := namePrefix + f.Fingerprint
+	name := policyName(collector, f.Fingerprint)
 	exclusions := r.Exclusions(f.HasSeverity)
 	match := make([]v1alpha1.Matcher, 0, len(f.Match)+len(exclusions))
 	for i := range f.Match {
@@ -62,12 +68,12 @@ func Policy(f analyze.Finding, collector, namespace string, r protect.Rules) v1a
 	}
 }
 
-// tracePolicy returns the policy of a trace finding: named advisor-<fingerprint>, targeting the
+// tracePolicy returns the policy of a trace finding: named as policyName says, targeting the
 // collector by name, matching the finding's matchers followed by one negated exact matcher on the
 // resource attribute k8s.namespace.name per protected namespace, and keeping none of the spans
 // they select.
 func tracePolicy(f analyze.Finding, collector, namespace string, r protect.Rules) v1alpha1.TelemetryPolicy {
-	name := namePrefix + f.Fingerprint
+	name := policyName(collector, f.Fingerprint)
 	match := make([]v1alpha1.Matcher, 0, len(f.Match)+len(r.Namespaces))
 	for i := range f.Match {
 		match = append(match, *f.Match[i].DeepCopy())
@@ -88,6 +94,33 @@ func tracePolicy(f analyze.Finding, collector, namespace string, r protect.Rules
 			},
 		},
 	}
+}
+
+// policyName returns the name, and policy ID, of the policy of a finding of a collector:
+// advisor-<collector>-<fingerprint>, so that two collectors in one namespace with the same finding
+// get distinct policies. When that is not a valid object name, because it is longer than 253
+// characters or the collector name does not fit in it, the collector part is lower-cased, every
+// character other than a-z, 0-9 and "-" becomes "-", and it is cut and trimmed of dashes, so that
+// the name keeps -<fingerprint> whole.
+func policyName(collector, fingerprint string) string {
+	name := namePrefix + collector + "-" + fingerprint
+	if len(validation.IsDNS1123Subdomain(name)) == 0 {
+		return name
+	}
+	part := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		return '-'
+	}, strings.ToLower(collector))
+	if keep := validation.DNS1123SubdomainMaxLength - len(namePrefix) - len(fingerprint) - 1; len(part) > keep {
+		part = part[:max(keep, 0)]
+	}
+	part = strings.Trim(part, "-")
+	if part == "" {
+		part = fallbackCollectorPart
+	}
+	return namePrefix + part + "-" + fingerprint
 }
 
 // manifest is the YAML shape of a TelemetryPolicy that a recommendation shows: no status and no

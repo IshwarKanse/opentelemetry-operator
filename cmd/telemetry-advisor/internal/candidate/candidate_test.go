@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
@@ -52,7 +53,7 @@ func TestPolicy_CarriesExclusions(t *testing.T) {
 
 	p := Policy(f, "gw", "observability", r)
 
-	assert.Equal(t, "advisor-0123456789ab", p.Name)
+	assert.Equal(t, "advisor-gw-0123456789ab", p.Name)
 	assert.Equal(t, "observability", p.Namespace)
 	assert.Equal(t, v1alpha1.GroupVersion.String(), p.APIVersion)
 	assert.Equal(t, "TelemetryPolicy", p.Kind)
@@ -81,6 +82,51 @@ func TestPolicy_CarriesExclusions(t *testing.T) {
 	assert.True(t, last.CaseInsensitive)
 	require.NotNil(t, last.Regex)
 	assert.Contains(t, *last.Regex, "error")
+}
+
+// TestPolicy_NamesThePolicyPerCollector: two collectors in one namespace with the same finding
+// get distinct policies, so committing one never replaces the other.
+func TestPolicy_NamesThePolicyPerCollector(t *testing.T) {
+	r := rules(t, v1alpha1.AdvisorProtect{})
+	for _, f := range []analyze.Finding{probeFinding(true), traceProbeFinding()} {
+		gw := Policy(f, "gw", "observability", r)
+		edge := Policy(f, "edge", "observability", r)
+
+		assert.Equal(t, "advisor-gw-"+f.Fingerprint, gw.Name, f.Signal)
+		assert.Equal(t, gw.Name, gw.Spec.Policy.ID, f.Signal)
+		assert.Equal(t, "advisor-edge-"+f.Fingerprint, edge.Name, f.Signal)
+		assert.Equal(t, edge.Name, edge.Spec.Policy.ID, f.Signal)
+	}
+}
+
+func TestPolicy_NameStaysAValidObjectName(t *testing.T) {
+	r := rules(t, v1alpha1.AdvisorProtect{})
+	f := probeFinding(true)
+	// "advisor-", "-" and the 12-character fingerprint leave 232 characters for the collector.
+	longest := strings.Repeat("a", validation.DNS1123SubdomainMaxLength)
+	for name, tc := range map[string]struct {
+		collector string
+		want      string
+	}{
+		"fits":                 {collector: "gw.edge-1", want: "advisor-gw.edge-1-0123456789ab"},
+		"too long":             {collector: longest, want: "advisor-" + longest[:232] + "-0123456789ab"},
+		"dash at the cut":      {collector: strings.Repeat("a", 231) + "-" + strings.Repeat("b", 21), want: "advisor-" + strings.Repeat("a", 231) + "-0123456789ab"},
+		"too long with dots":   {collector: strings.Repeat("ab.", 84) + "c", want: "advisor-" + strings.Repeat("ab-", 77) + "a-0123456789ab"},
+		"not a name fragment":  {collector: "GW_Main", want: "advisor-gw-main-0123456789ab"},
+		"nothing usable":       {collector: "__", want: "advisor-collector-0123456789ab"},
+		"leading dot or dash":  {collector: ".gw-", want: "advisor-gw-0123456789ab"},
+		"uppercase only fixed": {collector: "Gw", want: "advisor-gw-0123456789ab"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := Policy(f, tc.collector, "observability", r)
+
+			assert.Equal(t, tc.want, p.Name)
+			assert.Empty(t, validation.IsDNS1123Subdomain(p.Name))
+			assert.Equal(t, p.Name, p.Spec.Policy.ID)
+			assert.NotEqual(t, "advisor-"+f.Fingerprint, p.Name, "the console's policy for all collectors keeps that name")
+			assert.Equal(t, tc.collector, p.Spec.TargetRefs[0].Name, "the target keeps the collector's own name")
+		})
+	}
 }
 
 func TestPolicy_WithoutSeverityExcludesByBody(t *testing.T) {
