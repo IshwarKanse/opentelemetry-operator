@@ -1,0 +1,16 @@
+apiVersion: opentelemetry.io/v1alpha1
+kind: TelemetryPolicy
+metadata:
+  name: drop-healthz
+spec:
+  targetRefs:
+  - name: gw
+  policy:
+    id: drop-healthz
+    name: Drop health check logs
+    description: Drops log records whose body is a health check request.
+    log:
+      match:
+      - logField: body
+        regex: GET /healthz
+      keep: none

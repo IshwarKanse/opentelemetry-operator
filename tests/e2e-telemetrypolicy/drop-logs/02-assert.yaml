@@ -1,0 +1,17 @@
+apiVersion: opentelemetry.io/v1alpha1
+kind: TelemetryPolicy
+metadata:
+  name: drop-healthz
+status:
+  appliedTo:
+  - gw
+  (conditions[?type == 'Applied']):
+  - status: "True"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  (starts_with(name, 'gw-collector-')): true
+data:
+  collector.yaml:
+    (contains(@, 'filter/policy-')): true

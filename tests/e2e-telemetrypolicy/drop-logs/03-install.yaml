@@ -1,0 +1,31 @@
+# Same records as 01-install.yaml, sent after the collector has rolled out with the policy.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: telemetrygen-after-policy
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: telemetrygen-after-policy
+    spec:
+      restartPolicy: Never
+      initContainers:
+      - name: healthz
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.164.0
+        args:
+        - logs
+        - --otlp-endpoint=gw-collector:4317
+        - --otlp-insecure
+        - --logs=20
+        - --body=GET /healthz 200
+      containers:
+      - name: order
+        image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.164.0
+        args:
+        - logs
+        - --otlp-endpoint=gw-collector:4317
+        - --otlp-insecure
+        - --logs=20
+        - --body=order placed

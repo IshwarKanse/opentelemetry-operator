@@ -1,0 +1,146 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: telemetrypolicy-drop-logs
+# A TelemetryPolicy that drops log records whose body matches "GET /healthz" is
+# rendered into a filter processor of the targeted collector. Requires the operator
+# to run with --feature-gates=operator.telemetrypolicy.
+spec:
+  timeouts:
+    apply: 30s
+    assert: 3m
+    cleanup: 2m
+    exec: 5m
+  steps:
+  - name: Install the collector
+    try:
+    - apply:
+        file: 00-install.yaml
+    - assert:
+        file: 00-assert.yaml
+    catch:
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-collector
+  - name: Send logs before the policy
+    try:
+    - apply:
+        file: 01-install.yaml
+    - assert:
+        file: 01-assert.yaml
+    # Without a policy, the collector logs both kinds of records.
+    - script:
+        timeout: 3m
+        content: |
+          set -eu
+          POD=$(kubectl get pods -n "$NAMESPACE" \
+            -l app.kubernetes.io/component=opentelemetry-collector,app.kubernetes.io/instance="$NAMESPACE.gw" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' \
+            | awk 'NF == 1 {print $1}')
+          if [ "$(printf '%s\n' "$POD" | grep -c .)" -ne 1 ]; then
+            echo "ERROR: expected one running collector pod, found: $POD"; exit 1
+          fi
+          for i in $(seq 1 30); do
+            LOGS=$(kubectl logs "$POD" -n "$NAMESPACE" -c otc-container)
+            ORDERS=$(printf '%s\n' "$LOGS" | grep -c 'order placed' || true)
+            HEALTHZ=$(printf '%s\n' "$LOGS" | grep -c 'GET /healthz' || true)
+            echo "attempt $i: pod=$POD order placed=$ORDERS GET /healthz=$HEALTHZ"
+            if [ "$ORDERS" -ge 20 ] && [ "$HEALTHZ" -ge 20 ]; then exit 0; fi
+            sleep 5
+          done
+          echo "ERROR: the collector did not log both kinds of records"; exit 1
+    catch:
+    - podLogs:
+        selector: app=telemetrygen-before-policy
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-collector
+  - name: Apply the policy
+    try:
+    - apply:
+        file: 02-install.yaml
+    - assert:
+        file: 02-assert.yaml
+    # The policy is rendered into a new ConfigMap. Wait until the Deployment mounts it
+    # before waiting for the rollout, so the rollout is not the previous one.
+    - script:
+        timeout: 5m
+        content: |
+          set -eu
+          for i in $(seq 1 30); do
+            CM=$(kubectl get deployment gw-collector -n "$NAMESPACE" \
+              -o jsonpath='{.spec.template.spec.volumes[?(@.name=="otc-internal")].configMap.name}')
+            if kubectl get configmap "$CM" -n "$NAMESPACE" -o jsonpath='{.data.collector\.yaml}' \
+              | grep -q 'filter/policy-'; then
+              echo "Deployment gw-collector mounts ConfigMap $CM, which holds the policy processor"
+              kubectl rollout status deployment/gw-collector -n "$NAMESPACE" --timeout=3m
+              exit 0
+            fi
+            echo "attempt $i: Deployment gw-collector mounts ConfigMap $CM, which has no policy processor yet"
+            sleep 5
+          done
+          echo "ERROR: Deployment gw-collector does not mount a ConfigMap with the policy processor"; exit 1
+    catch:
+    - describe:
+        apiVersion: opentelemetry.io/v1alpha1
+        kind: TelemetryPolicy
+        name: drop-healthz
+    - get:
+        apiVersion: v1
+        kind: ConfigMap
+        format: yaml
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-collector
+    - podLogs:
+        namespace: opentelemetry-operator-system
+        selector: app.kubernetes.io/name=opentelemetry-operator,control-plane=controller-manager
+        tail: 200
+  - name: Send logs after the policy
+    try:
+    - apply:
+        file: 03-install.yaml
+    - assert:
+        file: 03-assert.yaml
+    # Only the pod that mounts the policy ConfigMap is checked. Its log holds only the
+    # records sent after the rollout. The health check records are sent before the order
+    # records, so once all order records are logged, any health check record that passed
+    # the filter would be logged too.
+    - script:
+        timeout: 3m
+        content: |
+          set -eu
+          CM=$(kubectl get deployment gw-collector -n "$NAMESPACE" \
+            -o jsonpath='{.spec.template.spec.volumes[?(@.name=="otc-internal")].configMap.name}')
+          POD=$(kubectl get pods -n "$NAMESPACE" \
+            -l app.kubernetes.io/component=opentelemetry-collector,app.kubernetes.io/instance="$NAMESPACE.gw" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.volumes[?(@.name=="otc-internal")].configMap.name}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' \
+            | awk -v cm="$CM" 'NF == 2 && $2 == cm {print $1}')
+          if [ "$(printf '%s\n' "$POD" | grep -c .)" -ne 1 ]; then
+            echo "ERROR: expected one running collector pod that mounts ConfigMap $CM, found: $POD"; exit 1
+          fi
+          for i in $(seq 1 30); do
+            ORDERS=$(kubectl logs "$POD" -n "$NAMESPACE" -c otc-container | grep -c 'order placed' || true)
+            echo "attempt $i: pod=$POD order placed=$ORDERS"
+            if [ "$ORDERS" -ge 20 ]; then break; fi
+            sleep 5
+          done
+          # One log snapshot for both checks, taken after the batch processor has flushed.
+          sleep 5
+          LOGS=$(kubectl logs "$POD" -n "$NAMESPACE" -c otc-container)
+          ORDERS=$(printf '%s\n' "$LOGS" | grep -c 'order placed' || true)
+          HEALTHZ=$(printf '%s\n' "$LOGS" | grep -c 'GET /healthz' || true)
+          echo "pod=$POD ConfigMap=$CM order placed=$ORDERS GET /healthz=$HEALTHZ"
+          if [ "$ORDERS" -lt 20 ]; then
+            echo "ERROR: the collector log does not contain the order records"; exit 1
+          fi
+          if [ "$HEALTHZ" -ne 0 ]; then
+            echo "ERROR: the collector log contains health check records"; exit 1
+          fi
+    catch:
+    - podLogs:
+        selector: app=telemetrygen-after-policy
+    - podLogs:
+        selector: app.kubernetes.io/component=opentelemetry-collector
+    - describe:
+        apiVersion: opentelemetry.io/v1alpha1
+        kind: TelemetryPolicy
+        name: drop-healthz

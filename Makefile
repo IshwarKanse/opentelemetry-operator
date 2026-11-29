@@ -545,6 +545,13 @@ e2e-clusterobservability: chainsaw
 	kubectl apply -f config/crd/bases/opentelemetry.io_clusterobservabilities.yaml
 	$(CHAINSAW) test --test-dir ./tests/e2e-clusterobservability --report-name e2e-clusterobservability --parallel 1
 
+# End-to-end tests for TelemetryPolicy. The operator must run with
+# --feature-gates=operator.telemetrypolicy.
+.PHONY: e2e-telemetrypolicy
+e2e-telemetrypolicy: chainsaw
+	kubectl apply -f config/crd/bases/opentelemetry.io_telemetrypolicies.yaml
+	$(CHAINSAW) test --test-dir ./tests/e2e-telemetrypolicy --report-name e2e-telemetrypolicy
+
 # end-to-end-test for testing automatic RBAC creation
 .PHONY: e2e-automatic-rbac
 e2e-automatic-rbac: chainsaw
