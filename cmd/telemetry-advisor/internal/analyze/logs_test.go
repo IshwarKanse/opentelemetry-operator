@@ -5,12 +5,14 @@ package analyze
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/faceair/drain"
@@ -236,12 +238,13 @@ func TestLogs_SkipsProtectedRecords(t *testing.T) {
 }
 
 func TestLogs_Kinds(t *testing.T) {
+	// One group: the records of shop/api that have a severity text, 230 of them.
 	var records []rec
 	records = append(records, repeat(50, func(i int) rec {
 		return rec{namespace: "shop", container: "api", sevText: "DEBUG", sevNum: plog.SeverityNumberDebug, body: fmt.Sprintf("cache miss for key user-%d", i)}
 	})...)
-	// 70 of the 130 INFO records: more than half of the group.
-	records = append(records, repeat(70, func(i int) rec {
+	// 120 of the 230: more than half of the group.
+	records = append(records, repeat(120, func(i int) rec {
 		return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processed order %d in %dms", i, i%7)}
 	})...)
 	records = append(records, repeat(30, func(i int) rec {
@@ -381,7 +384,7 @@ func TestLogs_MatchWithoutNamespaceOrContainer(t *testing.T) {
 	require.Len(t, f.Match, 1)
 	assert.Equal(t, "body", f.Match[0].LogField)
 	assert.Equal(t, `^tick .*?`, *f.Match[0].Regex)
-	assert.Equal(t, fingerprint(SignalLogs, "", "", "tick <*>"), f.Fingerprint)
+	assert.Equal(t, fingerprint(SignalLogs, "", "", false, "tick <*>"), f.Fingerprint)
 
 	// A namespace without a container.
 	logs = buildLogs(repeat(20, func(i int) rec {
@@ -394,14 +397,16 @@ func TestLogs_MatchWithoutNamespaceOrContainer(t *testing.T) {
 	assert.Equal(t, "body", findings[0].Match[1].LogField)
 }
 
-func TestLogs_GroupsByNamespaceContainerAndSeverity(t *testing.T) {
+func TestLogs_GroupsByNamespaceContainerAndSeverityPresence(t *testing.T) {
 	var records []rec
 	for i := range 20 {
 		for _, r := range []rec{
 			{namespace: "shop", container: "api", sevText: "INFO"},
+			{namespace: "shop", container: "api", sevText: "info"},
 			{namespace: "shop", container: "worker", sevText: "INFO"},
 			{namespace: "billing", container: "api", sevText: "INFO"},
-			{namespace: "shop", container: "api", sevText: "info"},
+			// A severity number without text: the group without severity text.
+			{namespace: "shop", container: "api", sevNum: plog.SeverityNumberInfo},
 		} {
 			r.body = fmt.Sprintf("tick %d", i)
 			records = append(records, r)
@@ -410,15 +415,166 @@ func TestLogs_GroupsByNamespaceContainerAndSeverity(t *testing.T) {
 
 	findings := Logs(buildLogs(records...), defaultRules(t))
 
-	require.Len(t, findings, 4)
+	type key struct {
+		namespace, container string
+		hasSeverity          bool
+	}
+	got := map[key]int{}
 	fingerprints := map[string]bool{}
 	for _, f := range findings {
-		assert.Equal(t, 20, f.Records)
-		assert.Equal(t, 25, f.SharePercent)
+		var namespace, container string
+		for _, m := range f.Match {
+			switch m.ResourceAttribute {
+			case "k8s.namespace.name":
+				namespace = *m.Exact
+			case "k8s.container.name":
+				container = *m.Exact
+			}
+		}
+		got[key{namespace, container, f.HasSeverity}] = f.Records
+		assert.Equal(t, fingerprint(SignalLogs, namespace, container, f.HasSeverity, "tick <*>"), f.Fingerprint)
 		fingerprints[f.Fingerprint] = true
 	}
-	// The severity text is not part of the fingerprint.
-	assert.Len(t, fingerprints, 3)
+	// INFO and info are one group; no text is another.
+	assert.Equal(t, map[key]int{
+		{"shop", "api", true}:    40,
+		{"shop", "api", false}:   20,
+		{"shop", "worker", true}: 20,
+		{"billing", "api", true}: 20,
+	}, got)
+	assert.Len(t, fingerprints, 4)
+}
+
+func TestLogs_SameTemplateAtInfoAndDebugIsOneFinding(t *testing.T) {
+	var records []rec
+	for i := range 30 {
+		records = append(records,
+			rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("cache miss for key user-%d", i)},
+			rec{namespace: "shop", container: "api", sevText: "DEBUG", sevNum: plog.SeverityNumberDebug, body: fmt.Sprintf("cache miss for key user-%d", 100+i)},
+		)
+	}
+
+	findings := Logs(buildLogs(records...), defaultRules(t))
+
+	require.Len(t, findings, 1)
+	f := findings[0]
+	assert.Equal(t, 60, f.Records)
+	assert.Equal(t, 100, f.SharePercent)
+	assert.True(t, f.HasSeverity)
+	assert.Equal(t, fingerprint(SignalLogs, "shop", "api", true, "cache miss for key <*>"), f.Fingerprint)
+	// Half DEBUG is not a debug finding.
+	assert.Equal(t, KindRepeated, f.Kind)
+}
+
+func TestLogs_DebugKindNeedsNinetyPercent(t *testing.T) {
+	logsWith := func(debug, info int) plog.Logs {
+		records := repeat(debug, func(i int) rec {
+			return rec{namespace: "shop", container: "api", sevText: "debug", sevNum: plog.SeverityNumberDebug, body: fmt.Sprintf("cache miss for key user-%d", i)}
+		})
+		records = append(records, repeat(info, func(i int) rec {
+			return rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("cache miss for key user-%d", 1000+i)}
+		})...)
+		return buildLogs(records...)
+	}
+
+	ninety := Logs(logsWith(18, 2), defaultRules(t))
+	require.Len(t, ninety, 1)
+	assert.Equal(t, KindDebug, ninety[0].Kind)
+	assert.Equal(t, `Debug logs in shop/api: "cache miss for key <*>"`, ninety[0].Title)
+
+	under := Logs(logsWith(17, 3), defaultRules(t))
+	require.Len(t, under, 1)
+	assert.Equal(t, KindRepeated, under[0].Kind)
+}
+
+func TestLogs_SubsampleScalesRecordsAndBytes(t *testing.T) {
+	require.Equal(t, 10_000, MaxAnalyzedRecords)
+	logs := buildLogs(repeat(2*MaxAnalyzedRecords, func(i int) rec {
+		return rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("tick %05d", i)}
+	})...)
+	var size int64
+	forEachRecord(logs, func(_ pcommon.Resource, lr plog.LogRecord) { size += oneRecordSize(t, lr) })
+
+	findings := Logs(logs, defaultRules(t))
+
+	require.Len(t, findings, 1)
+	f := findings[0]
+	// Every other record is analyzed; counts and bytes are scaled back to the whole input.
+	assert.Equal(t, 2*MaxAnalyzedRecords, f.Records)
+	assert.Equal(t, size, f.Bytes)
+	assert.Equal(t, 100, f.SharePercent)
+	// Samples come from the analyzed records.
+	assert.Equal(t, []string{"tick 00000", "tick 00002", "tick 00004"}, f.Samples)
+}
+
+func TestLogs_ScaledShareAccuracy(t *testing.T) {
+	// 50 000 records, 60% of them one template, in a random order; the analysis reads 10 000.
+	rnd := rand.New(rand.NewPCG(1, 2))
+	records := make([]rec, 50_000)
+	for i := range records {
+		if rnd.IntN(100) < 60 {
+			records[i] = rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d in %dms", rnd.IntN(1_000_000), rnd.IntN(1000))}
+		} else {
+			records[i] = rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("sent confirmation %d to customer %d of region %d", rnd.IntN(1_000_000), rnd.IntN(1_000_000), rnd.IntN(10))}
+		}
+	}
+	logs := buildLogs(records...)
+	var total, own int64
+	ownRecords := 0
+	forEachRecord(logs, func(_ pcommon.Resource, lr plog.LogRecord) {
+		size := oneRecordSize(t, lr)
+		total += size
+		if strings.HasPrefix(lr.Body().AsString(), "processed order ") {
+			own += size
+			ownRecords++
+		}
+	})
+	trueShare := float64(own) * 100 / float64(total)
+
+	findings := Logs(logs, defaultRules(t))
+
+	var f *Finding
+	for i := range findings {
+		if strings.HasPrefix(findings[i].Samples[0], "processed order ") {
+			f = &findings[i]
+		}
+	}
+	require.NotNil(t, f)
+	t.Logf("true share %.2f%%, %d records; scaled share %d%%, %d records", trueShare, ownRecords, f.SharePercent, f.Records)
+	assert.InDelta(t, trueShare, float64(f.SharePercent), 2)
+	assert.InDelta(t, ownRecords, f.Records, 0.02*float64(ownRecords))
+}
+
+func TestLogs_BoundedOnDistinctLines(t *testing.T) {
+	if testing.Short() {
+		t.Skip("analyzes 100 000 records")
+	}
+	// Drain compares a line with every cluster of the same length and first word: distinct
+	// lines make that quadratic, so the analysis reads a bounded subsample.
+	rnd := rand.New(rand.NewPCG(3, 4))
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("k8s.namespace.name", "shop")
+	rl.Resource().Attributes().PutStr("k8s.container.name", "api")
+	lrs := rl.ScopeLogs().AppendEmpty().LogRecords()
+	for range 100_000 {
+		lr := lrs.AppendEmpty()
+		lr.SetSeverityText("INFO")
+		lr.Body().SetStr(fmt.Sprintf("event %x %x %x %x %x", rnd.Uint64(), rnd.Uint64(), rnd.Uint64(), rnd.Uint64(), rnd.Uint64()))
+	}
+
+	start := time.Now()
+	findings := Logs(logs, defaultRules(t))
+	elapsed := time.Since(start)
+
+	t.Logf("100 000 distinct lines: %d findings in %s (race detector: %v)", len(findings), elapsed, raceDetector)
+	assert.Empty(t, findings)
+	// The race detector slows Drain about sixfold.
+	limit := 10 * time.Second
+	if raceDetector {
+		limit = 60 * time.Second
+	}
+	assert.Less(t, elapsed, limit)
 }
 
 func TestLogs_Deterministic(t *testing.T) {

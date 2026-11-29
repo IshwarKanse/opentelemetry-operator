@@ -39,35 +39,79 @@ func drainConfig() *drain.Config {
 	return config
 }
 
-// logGroup is the unprotected records of one namespace, container and severity text.
+// MaxAnalyzedRecords is the most log records that Logs clusters per call. Drain compares a line
+// with every cluster of the same length and first token, so distinct lines make clustering
+// quadratic; a larger input is analyzed through an evenly spaced subsample, and the counts and
+// bytes of the findings are scaled back to the whole input.
+const MaxAnalyzedRecords = 10_000
+
+// groupKey identifies a group: a workload's records with a severity text, or those without.
+type groupKey struct {
+	namespace, container string
+	hasSeverityText      bool
+}
+
+func compareGroupKeys(a, b groupKey) int {
+	return cmp.Or(
+		cmp.Compare(a.namespace, b.namespace),
+		cmp.Compare(a.container, b.container),
+		compareBools(a.hasSeverityText, b.hasSeverityText),
+	)
+}
+
+func compareBools(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	default:
+		return -1
+	}
+}
+
+// logGroup is the analyzed, unprotected records of one group.
 type logGroup struct {
-	namespace, container, severity string
-	drain                          *drain.Drain
-	records                        int
-	clusters                       map[*drain.LogCluster]*logCluster
-	order                          []*logCluster
+	groupKey
+	drain    *drain.Drain
+	records  int
+	clusters map[*drain.LogCluster]*logCluster
+	order    []*logCluster
 }
 
 // logCluster is what a Drain cluster of a group holds.
 type logCluster struct {
 	cluster *drain.LogCluster
 	records int
-	bytes   int64
-	bodies  []string
-	samples []string
+	// debugRecords is how many of the records are DEBUG or TRACE.
+	debugRecords int
+	bytes        int64
+	bodies       []string
+	samples      []string
 }
 
 // Logs returns the findings of the log records l, sorted by Bytes, descending.
 //
 // It skips the records that the rules protect, and groups the others by the resource attributes
-// k8s.namespace.name and k8s.container.name and by severity text. It clusters the bodies of each
-// group with Drain, and makes a finding of each cluster that holds at least 1% of the OTLP bytes
-// of all of l, protected records included. A record's size is that of an OTLP message that holds
-// it alone: its resource and scope are not counted, so the estimates are conservative.
+// k8s.namespace.name and k8s.container.name and by whether they have a severity text, so that a
+// template is one finding whatever its levels. It clusters the bodies of each group with Drain,
+// and makes a finding of each cluster that holds at least 1% of the OTLP bytes of all of l,
+// protected records included. A record's size is that of an OTLP message that holds it alone:
+// its resource and scope are not counted, so the estimates are conservative.
+//
+// When l holds more than MaxAnalyzedRecords records, Logs clusters only MaxAnalyzedRecords of
+// them, evenly spaced across l (record floor(k*total/MaxAnalyzedRecords) for each k), and
+// multiplies each finding's Records and Bytes by total/MaxAnalyzedRecords, rounded to the
+// nearest. Shares are those scaled bytes over the bytes of all of l, and samples come from the
+// analyzed records.
 func Logs(l plog.Logs, r protect.Rules) []Finding {
-	groups := map[[3]string]*logGroup{}
+	total := l.LogRecordCount()
+	analyzed := min(total, MaxAnalyzedRecords)
+	groups := map[groupKey]*logGroup{}
 	sizer := newRecordSizer()
-	var total int64
+	var totalBytes int64
+	// seen counts the records so far; next is the position of the next record to analyze.
+	seen, picked, next := 0, 0, 0
 	for _, rl := range l.ResourceLogs().All() {
 		res := rl.Resource()
 		namespace := stringAttribute(res.Attributes().Get(protect.NamespaceAttribute))
@@ -75,46 +119,48 @@ func Logs(l plog.Logs, r protect.Rules) []Finding {
 		for _, sl := range rl.ScopeLogs().All() {
 			for _, lr := range sl.LogRecords().All() {
 				size := sizer.size(lr)
-				total += size
+				totalBytes += size
+				position := seen
+				seen++
+				if position != next {
+					continue
+				}
+				picked++
+				next = picked * total / analyzed
 				if r.Log(res, lr) {
 					continue
 				}
-				key := [3]string{namespace, container, lr.SeverityText()}
+				key := groupKey{namespace: namespace, container: container, hasSeverityText: lr.SeverityText() != ""}
 				g, ok := groups[key]
 				if !ok {
 					g = &logGroup{
-						namespace: namespace,
-						container: container,
-						severity:  lr.SeverityText(),
-						drain:     drain.New(drainConfig()),
-						clusters:  map[*drain.LogCluster]*logCluster{},
+						groupKey: key,
+						drain:    drain.New(drainConfig()),
+						clusters: map[*drain.LogCluster]*logCluster{},
 					}
 					groups[key] = g
 				}
-				g.add(lr.Body().AsString(), size)
+				g.add(lr.Body().AsString(), isDebugSeverity(lr.SeverityText()), size)
 			}
 		}
 	}
-	if total == 0 {
+	if totalBytes == 0 {
 		return nil
 	}
 
 	// Groups in the order of their keys and clusters in the order of their first record, then a
 	// stable sort, so that findings of equal bytes always come in the same order.
 	var findings []Finding
-	for _, key := range slices.SortedFunc(maps.Keys(groups), compareKeys) {
-		findings = append(findings, groups[key].findings(total)...)
+	scale := func(n int64) int64 { return (n*int64(total) + int64(analyzed)/2) / int64(analyzed) }
+	for _, key := range slices.SortedFunc(maps.Keys(groups), compareGroupKeys) {
+		findings = append(findings, groups[key].findings(totalBytes, scale)...)
 	}
 	slices.SortStableFunc(findings, func(a, b Finding) int { return cmp.Compare(b.Bytes, a.Bytes) })
 	return findings
 }
 
-func compareKeys(a, b [3]string) int {
-	return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]), cmp.Compare(a[2], b[2]))
-}
-
 // add clusters a record of the group.
-func (g *logGroup) add(body string, size int64) {
+func (g *logGroup) add(body string, debug bool, size int64) {
 	g.records++
 	cluster := g.drain.Train(body)
 	c, ok := g.clusters[cluster]
@@ -124,6 +170,9 @@ func (g *logGroup) add(body string, size int64) {
 		g.order = append(g.order, c)
 	}
 	c.records++
+	if debug {
+		c.debugRecords++
+	}
 	c.bytes += size
 	c.bodies = append(c.bodies, body)
 	if len(c.samples) < maxSamples {
@@ -131,19 +180,20 @@ func (g *logGroup) add(body string, size int64) {
 	}
 }
 
-// findings returns the findings of the group's clusters that hold at least minSharePercent of
-// total bytes.
-func (g *logGroup) findings(total int64) []Finding {
+// findings returns the findings of the group's clusters whose records and bytes, scaled to the
+// whole input, hold at least minSharePercent of totalBytes.
+func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding {
 	var findings []Finding
 	for _, c := range g.order {
-		share := int(c.bytes * 100 / total)
+		bytes := scale(c.bytes)
+		share := int(bytes * 100 / totalBytes)
 		if share < minSharePercent {
 			continue
 		}
 		template := clusterTemplate(c.cluster)
 		pattern, ok := bodyRegex(template)
 		if !ok {
-			logger.V(1).Info("skipped a log pattern without a literal token", "namespace", g.namespace, "container", g.container, "severity", g.severity, "template", template)
+			logger.V(1).Info("skipped a log pattern without a literal token", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template)
 			continue
 		}
 		// Drain trims and splits on single spaces, so a template need not match its records from
@@ -151,7 +201,7 @@ func (g *logGroup) findings(total int64) []Finding {
 		// would make a wrong finding.
 		re, err := regexp.Compile(pattern)
 		if err != nil || !matchesAll(re, c.bodies) {
-			logger.V(1).Info("skipped a log pattern whose regex does not match all its records", "namespace", g.namespace, "container", g.container, "severity", g.severity, "template", template, "regex", pattern)
+			logger.V(1).Info("skipped a log pattern whose regex does not match all its records", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template, "regex", pattern)
 			continue
 		}
 
@@ -164,16 +214,16 @@ func (g *logGroup) findings(total int64) []Finding {
 		}
 		match = append(match, v1alpha1.Matcher{LogField: "body", Regex: new(pattern)})
 
-		kind := kindOf(template, g.severity, float64(c.records)/float64(g.records))
+		kind := kindOf(template, float64(c.debugRecords)/float64(c.records), float64(c.records)/float64(g.records))
 		findings = append(findings, Finding{
 			Signal:       SignalLogs,
 			Kind:         kind,
-			Fingerprint:  fingerprint(SignalLogs, g.namespace, g.container, template),
-			Title:        title(kind, g.severity, g.namespace, g.container, template),
+			Fingerprint:  fingerprint(SignalLogs, g.namespace, g.container, g.hasSeverityText, template),
+			Title:        title(kind, g.namespace, g.container, template),
 			Match:        match,
-			HasSeverity:  g.severity != "",
-			Records:      c.records,
-			Bytes:        c.bytes,
+			HasSeverity:  g.hasSeverityText,
+			Records:      int(scale(int64(c.records))),
+			Bytes:        bytes,
 			SharePercent: share,
 			Samples:      slices.Clone(c.samples),
 		})

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -26,10 +27,10 @@ const (
 const (
 	// KindProbe is a pattern of health probe requests, such as kubelet probes of /healthz.
 	KindProbe = "probe"
-	// KindDebug is a pattern of DEBUG or TRACE records.
+	// KindDebug is a pattern of which at least 90% of the records are DEBUG or TRACE.
 	KindDebug = "debug"
-	// KindRepeated is a pattern that holds more than half of the records of its workload and
-	// severity.
+	// KindRepeated is a pattern that holds more than half of the records of its group: its
+	// workload's records with a severity text, or those without.
 	KindRepeated = "repeated"
 	// KindScrape is a pattern of metrics scrapes.
 	KindScrape = "scrape"
@@ -66,25 +67,27 @@ type Finding struct {
 	// Match selects the finding's records. It does not exclude protected records: append the
 	// protection rules' exclusions to it.
 	Match []v1alpha1.Matcher
-	// HasSeverity is true when the finding's records have a severity text, so that the
-	// exclusions can select on it.
+	// HasSeverity is true when the finding's records have a severity text, of any level, so that
+	// the exclusions can select on it.
 	HasSeverity bool
-	// Records is the number of sampled records of the finding.
+	// Records is the number of sampled records of the finding, estimated from a subsample when
+	// the analysis read one.
 	Records int
-	// Bytes is the OTLP size of the finding's sampled records.
+	// Bytes is the OTLP size of the finding's sampled records, estimated from a subsample when the
+	// analysis read one.
 	Bytes int64
 	// SharePercent is Bytes as a percentage of the OTLP size of all the sampled records of the
 	// signal, protected ones included, rounded down.
 	SharePercent int
-	// Samples are up to three of the finding's records, the first ones received, each cut to
-	// 300 characters.
+	// Samples are up to three of the finding's records, the first ones analyzed, each cut to 300
+	// characters.
 	Samples []string
 }
 
 // fingerprint returns the first 12 hex characters of the SHA-256 of the signal, namespace,
-// container and template of a finding.
-func fingerprint(signal, namespace, container, template string) string {
-	sum := sha256.Sum256([]byte(signal + "\x00" + namespace + "\x00" + container + "\x00" + template))
+// container, presence of a severity text and template of a finding, NUL-separated.
+func fingerprint(signal, namespace, container string, hasSeverityText bool, template string) string {
+	sum := sha256.Sum256([]byte(signal + "\x00" + namespace + "\x00" + container + "\x00" + strconv.FormatBool(hasSeverityText) + "\x00" + template))
 	return hex.EncodeToString(sum[:])[:12]
 }
 
@@ -112,16 +115,15 @@ func sampleText(body string) string {
 	return truncate(body, maxSampleRunes, "")
 }
 
-// kindOf returns the kind of a finding with template and severityText that holds groupShare
-// (from 0 to 1) of the records of its workload and severity.
-func kindOf(template, severityText string, groupShare float64) string {
+// kindOf returns the kind of a finding with template, of which debugShare (from 0 to 1) of the
+// records are DEBUG or TRACE, and that holds groupShare (from 0 to 1) of its group's records.
+func kindOf(template string, debugShare, groupShare float64) string {
 	for _, marker := range probeMarkers {
 		if strings.Contains(template, marker) {
 			return KindProbe
 		}
 	}
-	severity := strings.ToLower(severityText)
-	if strings.HasPrefix(severity, "debug") || strings.HasPrefix(severity, "trace") {
+	if debugShare >= 0.9 {
 		return KindDebug
 	}
 	if groupShare > 0.5 {
@@ -130,27 +132,24 @@ func kindOf(template, severityText string, groupShare float64) string {
 	return KindPattern
 }
 
+// isDebugSeverity reports whether a severity text is DEBUG or TRACE, ignoring case.
+func isDebugSeverity(text string) bool {
+	return strings.EqualFold(text, "DEBUG") || strings.EqualFold(text, "TRACE")
+}
+
 // title returns the rule-based title of a finding: one line of at most maxTitleRunes characters.
-func title(kind, severityText, namespace, container, template string) string {
+func title(kind, namespace, container, template string) string {
 	where := workload(namespace, container)
-	severity := ""
-	if severityText != "" {
-		severity = severityText + " "
-	}
 	var t string
 	switch kind {
 	case KindProbe:
 		t = "Health probe logs in " + where
 	case KindDebug:
-		t = severity + "logs in " + where + `: "` + template + `"`
+		t = "Debug logs in " + where + `: "` + template + `"`
 	case KindRepeated:
-		t = "Repeated " + severity + "log in " + where + `: "` + template + `"`
+		t = "Repeated log in " + where + `: "` + template + `"`
 	default:
-		if severity == "" {
-			t = "Log pattern in " + where + `: "` + template + `"`
-		} else {
-			t = severity + "log pattern in " + where + `: "` + template + `"`
-		}
+		t = "Log pattern in " + where + `: "` + template + `"`
 	}
 	t = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
