@@ -185,8 +185,9 @@ func (g *logGroup) add(body string, debug bool, size int64) {
 func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding {
 	var findings []Finding
 	for _, c := range g.order {
-		bytes := scale(c.bytes)
-		share := int(bytes * 100 / totalBytes)
+		// A subsample can over-represent a cluster; it never holds more than the input.
+		bytes := min(scale(c.bytes), totalBytes)
+		share := min(int(bytes*100/totalBytes), 100)
 		if share < minSharePercent {
 			continue
 		}
@@ -205,14 +206,7 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 			continue
 		}
 
-		var match []v1alpha1.Matcher
-		if g.namespace != "" {
-			match = append(match, v1alpha1.Matcher{ResourceAttribute: protect.NamespaceAttribute, Exact: new(g.namespace)})
-		}
-		if g.container != "" {
-			match = append(match, v1alpha1.Matcher{ResourceAttribute: containerAttribute, Exact: new(g.container)})
-		}
-		match = append(match, v1alpha1.Matcher{LogField: "body", Regex: new(pattern)})
+		match := append(g.matchers(), v1alpha1.Matcher{LogField: "body", Regex: new(pattern)})
 
 		kind := kindOf(template, float64(c.debugRecords)/float64(c.records), float64(c.records)/float64(g.records))
 		findings = append(findings, Finding{
@@ -229,6 +223,26 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 		})
 	}
 	return findings
+}
+
+// matchers returns the matchers that select the group, and only the group: its namespace and
+// container, or their absence, and the presence or absence of a severity text. The exclusions of
+// the protection rules depend on the presence of a severity text, so a finding must not select
+// records of another group, which those exclusions would not cover.
+func (g *logGroup) matchers() []v1alpha1.Matcher {
+	var matchers []v1alpha1.Matcher
+	for _, attr := range []struct{ key, value string }{
+		{protect.NamespaceAttribute, g.namespace},
+		{containerAttribute, g.container},
+	} {
+		if attr.value != "" {
+			matchers = append(matchers, v1alpha1.Matcher{ResourceAttribute: attr.key, Exact: new(attr.value)})
+		} else {
+			matchers = append(matchers, v1alpha1.Matcher{ResourceAttribute: attr.key, Exists: new(true), Negate: true})
+		}
+	}
+	// severity_text is always set: "" when the record has none.
+	return append(matchers, v1alpha1.Matcher{LogField: "severity_text", Exact: new(""), Negate: g.hasSeverityText})
 }
 
 // clusterTemplate returns the template of a Drain cluster. The library keeps it unexported; its

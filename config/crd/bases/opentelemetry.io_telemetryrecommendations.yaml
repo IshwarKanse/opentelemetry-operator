@@ -27,7 +27,7 @@ spec:
       jsonPath: .spec.title
       name: Finding
       type: string
-    - description: The finding's percent of the sampled records
+    - description: The finding's percent of the sampled bytes
       jsonPath: .spec.evidence.sharePercent
       name: Share
       type: integer

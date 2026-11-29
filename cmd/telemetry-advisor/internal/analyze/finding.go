@@ -64,8 +64,9 @@ type Finding struct {
 	Fingerprint string
 	// Title is a rule-based, single-line title of at most 120 characters.
 	Title string
-	// Match selects the finding's records. It does not exclude protected records: append the
-	// protection rules' exclusions to it.
+	// Match selects the finding's records: its group (the namespace and container, or their
+	// absence, and whether a severity text is present) and the body regex last. It does not
+	// exclude protected records: append the protection rules' Exclusions(HasSeverity) to it.
 	Match []v1alpha1.Matcher
 	// HasSeverity is true when the finding's records have a severity text, of any level, so that
 	// the exclusions can select on it.

@@ -63,6 +63,9 @@ var severityNames = []severityName{
 	{"warning", plog.SeverityNumberWarn},
 	{"error", plog.SeverityNumberError},
 	{"err", plog.SeverityNumberError},
+	// java.util.logging's SEVERE and zap's DPANIC.
+	{"severe", plog.SeverityNumberError},
+	{"dpanic", plog.SeverityNumberError},
 	{"fatal", plog.SeverityNumberFatal},
 	{"critical", plog.SeverityNumberFatal},
 	{"crit", plog.SeverityNumberFatal},
@@ -154,7 +157,8 @@ func (r Rules) Log(res pcommon.Resource, lr plog.LogRecord) bool {
 // Exclusions returns the matchers to append to a log policy so that it keeps protected records.
 // For a policy whose records have a severity text (hasSeverity), that is one negated,
 // case-insensitive severity_text regex for the severities at or above MinSeverity; otherwise one
-// negated body regex per body pattern. Both add, per protected log type, a negated exact matcher
+// negated body regex per body pattern. Both add a negated exact matcher on the resource attribute
+// k8s.namespace.name per protected namespace and, per protected log type, a negated exact matcher
 // on the resource attribute and one on the log attribute openshift.log.type.
 //
 // A record that has only a severity number cannot be excluded by severity, because a matcher
@@ -176,6 +180,9 @@ func (r Rules) Exclusions(hasSeverity bool) []v1alpha1.Matcher {
 				Negate:   true,
 			})
 		}
+	}
+	for _, namespace := range r.Namespaces {
+		matchers = append(matchers, v1alpha1.Matcher{ResourceAttribute: NamespaceAttribute, Exact: new(namespace), Negate: true})
 	}
 	for _, logType := range r.LogTypes {
 		matchers = append(matchers,

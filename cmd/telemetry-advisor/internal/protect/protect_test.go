@@ -73,6 +73,9 @@ func TestRules_Log(t *testing.T) {
 		{name: "severity text only, error:", record: record{sevText: "error:", body: "ok"}, protected: true},
 		{name: "severity text only, info", record: record{sevText: "info", body: "connection failed"}, protected: false},
 		{name: "severity text only, crit", record: record{sevText: "CRIT", body: "ok"}, protected: true},
+		// java.util.logging and zap names.
+		{name: "severity text only, SEVERE", record: record{sevText: "SEVERE", body: "ok"}, protected: true},
+		{name: "severity text only, dpanic", record: record{sevText: "dpanic", body: "ok"}, protected: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -110,12 +113,12 @@ func TestRules_ExclusionsSeverityRegex(t *testing.T) {
 		minSeverity string
 		regex       string
 	}{
-		{minSeverity: "WARN", regex: "^(warn|warning|error|err|fatal|critical|crit|alert|emerg|emergency|panic)"},
-		{minSeverity: "ERROR", regex: "^(error|err|fatal|critical|crit|alert|emerg|emergency|panic)"},
+		{minSeverity: "WARN", regex: "^(warn|warning|error|err|severe|dpanic|fatal|critical|crit|alert|emerg|emergency|panic)"},
+		{minSeverity: "ERROR", regex: "^(error|err|severe|dpanic|fatal|critical|crit|alert|emerg|emergency|panic)"},
 		{minSeverity: "FATAL", regex: "^(fatal|critical|crit|alert|emerg|emergency|panic)"},
-		{minSeverity: "INFO", regex: "^(info|notice|warn|warning|error|err|fatal|critical|crit|alert|emerg|emergency|panic)"},
-		{minSeverity: "DEBUG", regex: "^(debug|info|notice|warn|warning|error|err|fatal|critical|crit|alert|emerg|emergency|panic)"},
-		{minSeverity: "TRACE", regex: "^(trace|debug|info|notice|warn|warning|error|err|fatal|critical|crit|alert|emerg|emergency|panic)"},
+		{minSeverity: "INFO", regex: "^(info|notice|warn|warning|error|err|severe|dpanic|fatal|critical|crit|alert|emerg|emergency|panic)"},
+		{minSeverity: "DEBUG", regex: "^(debug|info|notice|warn|warning|error|err|severe|dpanic|fatal|critical|crit|alert|emerg|emergency|panic)"},
+		{minSeverity: "TRACE", regex: "^(trace|debug|info|notice|warn|warning|error|err|severe|dpanic|fatal|critical|crit|alert|emerg|emergency|panic)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.minSeverity, func(t *testing.T) {
@@ -192,6 +195,30 @@ func TestRules_ExclusionsLogTypes(t *testing.T) {
 	}
 }
 
+func TestRules_ExclusionsNamespaces(t *testing.T) {
+	rules, err := FromSpec(v1alpha1.AdvisorProtect{
+		MinSeverity:  "WARN",
+		BodyPatterns: []string{"fail"},
+		Namespaces:   []string{"openshift-etcd", "payments"},
+	})
+	require.NoError(t, err)
+
+	for _, hasSeverity := range []bool{true, false} {
+		var namespaces []string
+		for _, m := range rules.Exclusions(hasSeverity) {
+			if m.ResourceAttribute != "k8s.namespace.name" {
+				continue
+			}
+			require.NotNil(t, m.Exact)
+			assert.True(t, m.Negate)
+			assert.Nil(t, m.Regex)
+			assert.Nil(t, m.Exists)
+			namespaces = append(namespaces, *m.Exact)
+		}
+		assert.Equal(t, []string{"openshift-etcd", "payments"}, namespaces, "hasSeverity=%v", hasSeverity)
+	}
+}
+
 func TestFromSpec(t *testing.T) {
 	rules, err := FromSpec(v1alpha1.AdvisorProtect{
 		MinSeverity:  "ERROR",
@@ -264,7 +291,7 @@ func TestRules_LogAgreesWithExclusions(t *testing.T) {
 	exclusion := rules.Exclusions(true)[0]
 	excluded := regexp.MustCompile("(?i)" + *exclusion.Regex)
 
-	for _, text := range []string{"WARN", "Warning", "warning:", "ERROR", "Err", "error:", "FATAL", "critical", "CRIT", "alert", "EMERG", "panic", "INFO", "info", "Information", "DEBUG", "notice", "trace", "W", "E"} {
+	for _, text := range []string{"WARN", "Warning", "warning:", "ERROR", "Err", "error:", "FATAL", "critical", "CRIT", "alert", "EMERG", "panic", "SEVERE", "DPanic", "INFO", "info", "Information", "DEBUG", "notice", "trace", "W", "E"} {
 		res, lr := record{sevText: text, body: "ok"}.build()
 		assert.Equal(t, excluded.MatchString(text), rules.Log(res, lr), text)
 	}

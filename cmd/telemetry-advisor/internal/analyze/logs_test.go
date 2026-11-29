@@ -23,6 +23,7 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/protect"
+	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
 )
 
 // defaultRules are the protection rules of an advisor that leaves spec.protect to its CRD
@@ -92,8 +93,10 @@ func forEachRecord(logs plog.Logs, f func(res pcommon.Resource, lr plog.LogRecor
 	}
 }
 
-// matches evaluates matchers against a log record as a TelemetryPolicy does: all of them
-// must match. It supports the fields and match keys that the advisor uses.
+// matches evaluates matchers against a log record as the rendered TelemetryPolicy does
+// (internal/telemetrypolicy/render.go): all of them must match; an absent attribute is nil, so
+// exact and regex do not match it and exists does not; severity_text is always set, "" when
+// empty. It supports the fields and match keys that the advisor uses.
 func matches(t *testing.T, matchers []v1alpha1.Matcher, res pcommon.Resource, lr plog.LogRecord) bool {
 	t.Helper()
 	for _, m := range matchers {
@@ -101,11 +104,13 @@ func matches(t *testing.T, matchers []v1alpha1.Matcher, res pcommon.Resource, lr
 		var present bool
 		switch {
 		case m.ResourceAttribute != "":
-			v, ok := res.Attributes().Get(m.ResourceAttribute)
-			value, present = v.AsString(), ok
+			if v, ok := res.Attributes().Get(m.ResourceAttribute); ok {
+				value, present = v.AsString(), true
+			}
 		case m.LogAttribute != "":
-			v, ok := lr.Attributes().Get(m.LogAttribute)
-			value, present = v.AsString(), ok
+			if v, ok := lr.Attributes().Get(m.LogAttribute); ok {
+				value, present = v.AsString(), true
+			}
 		case m.LogField == "body":
 			value, present = lr.Body().AsString(), true
 		case m.LogField == "severity_text":
@@ -123,6 +128,8 @@ func matches(t *testing.T, matchers []v1alpha1.Matcher, res pcommon.Resource, lr
 				pattern = "(?i)" + pattern
 			}
 			ok = present && regexp.MustCompile(pattern).MatchString(value)
+		case m.Exists != nil && *m.Exists:
+			ok = present
 		default:
 			t.Fatalf("unsupported match key: %+v", m)
 		}
@@ -155,17 +162,20 @@ func TestLogs_FindsProbePattern(t *testing.T) {
 		assert.Contains(t, sample, "kube-probe")
 	}
 
-	// Namespace and container exact, then the body.
-	require.Len(t, first.Match, 3)
+	// Namespace and container exact, a severity text present, then the body.
+	require.Len(t, first.Match, 4)
 	assert.Equal(t, "k8s.namespace.name", first.Match[0].ResourceAttribute)
 	assert.Equal(t, "ingress-nginx", *first.Match[0].Exact)
 	assert.Equal(t, "k8s.container.name", first.Match[1].ResourceAttribute)
 	assert.Equal(t, "controller", *first.Match[1].Exact)
-	assert.Equal(t, "body", first.Match[2].LogField)
-	require.NotNil(t, first.Match[2].Regex)
-	assert.True(t, strings.HasPrefix(*first.Match[2].Regex, "^"))
-	for _, m := range first.Match {
+	assert.Equal(t, v1alpha1.Matcher{LogField: "severity_text", Exact: new(""), Negate: true}, first.Match[2])
+	assert.Equal(t, "body", first.Match[3].LogField)
+	require.NotNil(t, first.Match[3].Regex)
+	assert.True(t, strings.HasPrefix(*first.Match[3].Regex, "^"))
+	for _, m := range []v1alpha1.Matcher{first.Match[0], first.Match[1], first.Match[3]} {
 		assert.False(t, m.Negate)
+	}
+	for _, m := range first.Match {
 		assert.False(t, m.CaseInsensitive)
 	}
 
@@ -370,7 +380,7 @@ func TestLogs_DropsTemplateWithoutLiteral(t *testing.T) {
 	assert.Empty(t, Logs(logs, defaultRules(t)))
 }
 
-func TestLogs_MatchWithoutNamespaceOrContainer(t *testing.T) {
+func TestLogs_MatchPinsTheGroup(t *testing.T) {
 	// A severity number without text falls in the group with no severity text.
 	logs := buildLogs(repeat(20, func(i int) rec {
 		return rec{sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", i)}
@@ -381,20 +391,135 @@ func TestLogs_MatchWithoutNamespaceOrContainer(t *testing.T) {
 	require.Len(t, findings, 1)
 	f := findings[0]
 	assert.False(t, f.HasSeverity)
-	require.Len(t, f.Match, 1)
-	assert.Equal(t, "body", f.Match[0].LogField)
-	assert.Equal(t, `^tick .*?`, *f.Match[0].Regex)
+	// No namespace, no container, no severity text, then the body.
+	assert.Equal(t, []v1alpha1.Matcher{
+		{ResourceAttribute: "k8s.namespace.name", Exists: new(true), Negate: true},
+		{ResourceAttribute: "k8s.container.name", Exists: new(true), Negate: true},
+		{LogField: "severity_text", Exact: new("")},
+		{LogField: "body", Regex: new(`^tick .*?`)},
+	}, f.Match)
 	assert.Equal(t, fingerprint(SignalLogs, "", "", false, "tick <*>"), f.Fingerprint)
 
-	// A namespace without a container.
+	// A namespace without a container, with a severity text.
 	logs = buildLogs(repeat(20, func(i int) rec {
 		return rec{namespace: "shop", sevText: "INFO", body: fmt.Sprintf("tick %d", i)}
 	})...)
 	findings = Logs(logs, defaultRules(t))
 	require.Len(t, findings, 1)
-	require.Len(t, findings[0].Match, 2)
-	assert.Equal(t, "k8s.namespace.name", findings[0].Match[0].ResourceAttribute)
-	assert.Equal(t, "body", findings[0].Match[1].LogField)
+	assert.Equal(t, []v1alpha1.Matcher{
+		{ResourceAttribute: "k8s.namespace.name", Exact: new("shop")},
+		{ResourceAttribute: "k8s.container.name", Exists: new(true), Negate: true},
+		{LogField: "severity_text", Exact: new(""), Negate: true},
+		{LogField: "body", Regex: new(`^tick .*?`)},
+	}, findings[0].Match)
+}
+
+// TestLogs_MatchAndExclusionsNeverSelectProtected checks the safety property of a finding: its
+// Match with the rules' exclusions selects no protected record of the input, in its own group or
+// in another one.
+func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{
+		MinSeverity:  "WARN",
+		BodyPatterns: []string{"(?i)(error|fail|panic|exception|fatal|warn)"},
+		Namespaces:   []string{"payments"},
+		LogTypes:     []string{"audit"},
+	})
+	require.NoError(t, err)
+
+	var records []rec
+	for i := range 30 {
+		records = append(records,
+			// shop/api without severity text: a finding "connection to <*> closed".
+			rec{namespace: "shop", container: "api", body: fmt.Sprintf("connection to db-%d closed", i)},
+			// shop/api with severity text: a finding "processing request <*>".
+			rec{namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("processing request %d", i)},
+			// No namespace or container: a finding "tick <*>".
+			rec{sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", i)},
+			// A protected namespace with lines that share the prefix.
+			rec{namespace: "payments", container: "ledger", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: fmt.Sprintf("tick %d", i)},
+		)
+	}
+	victims := []rec{
+		// H1: the no-text finding's template at ERROR.
+		{namespace: "shop", container: "api", sevText: "ERROR", sevNum: plog.SeverityNumberError, body: "connection to db-7 closed unexpectedly"},
+		// H2: the text finding's template without severity, protected by a body pattern.
+		{namespace: "shop", container: "api", body: "processing request 99 failed: timeout"},
+		// H3: the no-namespace finding's template in a protected namespace.
+		{namespace: "payments", container: "ledger", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: "tick 5"},
+		// H4: java.util.logging's SEVERE, and zap's DPANIC with no severity number.
+		{namespace: "shop", container: "api", sevText: "SEVERE", sevNum: plog.SeverityNumberError, body: "processing request 42 handled with exception"},
+		{namespace: "shop", container: "api", sevText: "DPANIC", body: "processing request 43"},
+		// A Warning text. (A record protected only by its severity number, without text, is the
+		// accepted exception: no matcher selects on the number, so it is left out here.)
+		{namespace: "shop", container: "api", sevText: "Warning", body: "processing request 44"},
+		// A protected log type, on the resource and on the record.
+		{sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: "tick 6"},
+		{namespace: "shop", container: "api", body: "connection to db-9 closed"},
+	}
+	logs := buildLogs(append(records, victims...)...)
+	// The last two victims carry openshift.log.type=audit.
+	n := logs.ResourceLogs().Len()
+	logs.ResourceLogs().At(n-2).Resource().Attributes().PutStr("openshift.log.type", "audit")
+	logs.ResourceLogs().At(n-1).ScopeLogs().At(0).LogRecords().At(0).Attributes().PutStr("openshift.log.type", "audit")
+
+	findings := Logs(logs, rules)
+
+	// The property is not vacuous: each group makes its finding.
+	regexes := map[string]bool{}
+	for _, f := range findings {
+		regexes[*f.Match[len(f.Match)-1].Regex] = true
+	}
+	for _, want := range []string{`^connection to .*? closed`, `^processing request .*?`, `^tick .*?`} {
+		assert.True(t, regexes[want], "no finding %s in %v", want, regexes)
+	}
+	protected := 0
+	forEachRecord(logs, func(res pcommon.Resource, lr plog.LogRecord) {
+		if !rules.Log(res, lr) {
+			return
+		}
+		protected++
+		for _, f := range findings {
+			policy := append(slices.Clone(f.Match), rules.Exclusions(f.HasSeverity)...)
+			assert.False(t, matches(t, policy, res, lr), "%q selects the protected record %q (severity %q)", f.Title, lr.Body().AsString(), lr.SeverityText())
+		}
+	})
+	// The 30 payments lines and every victim.
+	assert.Equal(t, 30+len(victims), protected)
+
+	// The policies render: the renderer accepts the group matchers.
+	for _, f := range findings {
+		policy := v1alpha1.TelemetryPolicy{}
+		policy.Name = "finding-" + f.Fingerprint
+		policy.Spec.Policy = v1alpha1.PolicySpec{
+			ID:   f.Fingerprint,
+			Name: f.Title,
+			Log:  &v1alpha1.LogTarget{Match: append(slices.Clone(f.Match), rules.Exclusions(f.HasSeverity)...), Keep: "none"},
+		}
+		rendered, err := telemetrypolicy.Render(policy)
+		require.NoError(t, err, f.Title)
+		t.Logf("%s: %v", f.Title, rendered.Config["log_conditions"])
+	}
+}
+
+func TestLogs_ClampsShareAndBytes(t *testing.T) {
+	// The subsample reads every other record, and every other record is a long line of one
+	// template: scaled, it would hold more than all the bytes of the input.
+	var records []rec
+	for i := range MaxAnalyzedRecords {
+		records = append(records,
+			rec{namespace: "shop", container: "api", sevText: "INFO", body: fmt.Sprintf("processed order %d with a long payload %s", i, strings.Repeat("x", 200))},
+			rec{namespace: "shop", container: "api", sevText: "INFO", body: "x"},
+		)
+	}
+	logs := buildLogs(records...)
+	var total int64
+	forEachRecord(logs, func(_ pcommon.Resource, lr plog.LogRecord) { total += oneRecordSize(t, lr) })
+
+	findings := Logs(logs, defaultRules(t))
+
+	require.Len(t, findings, 1)
+	assert.Equal(t, 100, findings[0].SharePercent)
+	assert.Equal(t, total, findings[0].Bytes)
 }
 
 func TestLogs_GroupsByNamespaceContainerAndSeverityPresence(t *testing.T) {

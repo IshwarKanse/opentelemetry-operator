@@ -181,7 +181,7 @@ type TelemetryRecommendationStatus struct {
 // +kubebuilder:printcolumn:name="Collector",type="string",JSONPath=".spec.collectorRef",description="The collector the finding is about"
 // +kubebuilder:printcolumn:name="Signal",type="string",JSONPath=".spec.signal",description="The signal of the finding"
 // +kubebuilder:printcolumn:name="Finding",type="string",JSONPath=".spec.title",description="The finding"
-// +kubebuilder:printcolumn:name="Share",type="integer",JSONPath=".spec.evidence.sharePercent",description="The finding's percent of the sampled records"
+// +kubebuilder:printcolumn:name="Share",type="integer",JSONPath=".spec.evidence.sharePercent",description="The finding's percent of the sampled bytes"
 // +kubebuilder:printcolumn:name="Risk",type="string",JSONPath=".spec.risk",description="The risk of applying the recommendation"
 // +kubebuilder:printcolumn:name="State",type="string",JSONPath=".status.state",description="Proposed, Applied or Stale"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
