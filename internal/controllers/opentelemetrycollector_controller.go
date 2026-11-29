@@ -59,17 +59,21 @@ import (
 
 const collectorOwnerKind = "OpenTelemetryCollector"
 
-// ownedUnreferencedRBACTypes lists RBAC object types that do not carry an
-// owner reference: cluster-scoped objects (ClusterRole, ClusterRoleBinding)
-// and namespace-scoped objects created in a different namespace than the
-// collector CR (Role, RoleBinding for filter.namespace). These are cleaned
-// up explicitly by the finalizer.
-var ownedUnreferencedRBACTypes = []client.Object{
-	&rbacv1.ClusterRole{},
-	&rbacv1.ClusterRoleBinding{},
-	&rbacv1.Role{},
-	&rbacv1.RoleBinding{},
-}
+// ownedUnreferencedClusterRBACTypes and ownedUnreferencedNamespacedRBACTypes
+// list RBAC object types that do not carry an owner reference: cluster-scoped
+// objects (ClusterRole, ClusterRoleBinding) and namespace-scoped objects
+// created in a different namespace than the collector CR (Role, RoleBinding
+// for filter.namespace). These are cleaned up explicitly by the finalizer.
+var (
+	ownedUnreferencedClusterRBACTypes = []client.Object{
+		&rbacv1.ClusterRole{},
+		&rbacv1.ClusterRoleBinding{},
+	}
+	ownedUnreferencedNamespacedRBACTypes = []client.Object{
+		&rbacv1.Role{},
+		&rbacv1.RoleBinding{},
+	}
+)
 
 // OpenTelemetryCollectorReconciler reconciles a OpenTelemetryCollector object.
 type OpenTelemetryCollectorReconciler struct {
@@ -119,13 +123,26 @@ func (r *OpenTelemetryCollectorReconciler) findOtelOwnedObjects(ctx context.Cont
 
 // findUnreferencedRBACObjects finds RBAC objects that do not carry an owner
 // reference (cluster-scoped and cross-namespace namespace-scoped objects).
+// It only lists the types the operator was detected to be allowed to create:
+// the cluster-scoped ones when it may create cluster RBAC, the namespaced ones
+// when it may create namespaced RBAC. Listing a type the operator may not list
+// never returns, because the cached client's informer for it never syncs.
+// Listing all four types was a latent hang for installs granted namespaced
+// RBAC only: deleting any collector blocked on the ClusterRole list.
 func (r *OpenTelemetryCollectorReconciler) findUnreferencedRBACObjects(ctx context.Context, params manifests.Params) (map[types.UID]client.Object, error) {
 	ownedObjects := map[types.UID]client.Object{}
 	listOps := &client.ListOptions{
 		LabelSelector: labels.SelectorFromSet(
 			manifestutils.SelectorLabels(params.OtelCol.ObjectMeta, collector.ComponentOpenTelemetryCollector)),
 	}
-	for _, objectType := range ownedUnreferencedRBACTypes {
+	var objectTypes []client.Object
+	if params.Config.Internal.CreateClusterRBACPermissions == rbac.Available {
+		objectTypes = append(objectTypes, ownedUnreferencedClusterRBACTypes...)
+	}
+	if params.Config.Internal.CreateNamespacedRBACPermissions == rbac.Available {
+		objectTypes = append(objectTypes, ownedUnreferencedNamespacedRBACTypes...)
+	}
+	for _, objectType := range objectTypes {
 		objs, err := getList(ctx, r, objectType, listOps)
 		if err != nil {
 			return nil, err
