@@ -45,12 +45,16 @@ type Result struct {
 	Dropped int64
 	// Kept is the number of replayed records that the processor kept.
 	Kept int64
-	// ProtectedDropped is the number of protected records that the processor dropped.
+	// ProtectedDropped is the number of protected records that the processor dropped. A span is
+	// protected when its trace holds a span with an error status and the rules protect such
+	// traces.
 	ProtectedDropped int64
-	// OrphanedSpans is the number of spans kept without the rest of their trace.
+	// OrphanedSpans is the number of spans kept without the rest of their trace: spans that have a
+	// parent span ID, whose parent was replayed and dropped.
 	OrphanedSpans int64
 	// Skipped is the number of records left out of the replay because each one alone is larger
-	// than ottlrun.MaxInputBytes as an OTLP JSON document.
+	// than ottlrun.MaxInputBytes as an OTLP JSON document. For a trace policy, it is the number
+	// of spans of the traces that are each larger alone.
 	Skipped int64
 	// EngineVersion is the version of the contrib processors that ran the policy.
 	EngineVersion string
@@ -70,11 +74,11 @@ type Result struct {
 // are summed. A policy is accepted only when the processor dropped records, no protected record
 // (by r.Log), and no orphaned span, and every document ran without an error. Run does not change
 // the sample.
+//
+// A trace policy replays the spans of the sample instead, in documents that each hold whole
+// traces, so that a kept span whose parent was dropped counts as orphaned (see runTraces).
 func Run(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r protect.Rules) Result {
 	res := Result{EngineVersion: ottlrun.EngineVersion}
-	if p.Spec.Policy.Trace != nil {
-		return engineError(res, "replaying a trace policy is not implemented")
-	}
 
 	rendered, err := telemetrypolicy.Render(p)
 	if err != nil {
@@ -84,6 +88,9 @@ func Run(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r pro
 	// The overlay doubles every "$" for the collector's confmap, which ottlrun emulates, so the
 	// processor reads exactly what the renderer wrote.
 	config, _ := escapeDollars(rendered.Config).(map[string]any)
+	if rendered.Signal == telemetrypolicy.SignalTraces {
+		return runTraces(ctx, res, component, config, s.Traces, r, ottlrun.MaxInputBytes)
+	}
 
 	var protectedIn, protectedOut int64
 	var message string

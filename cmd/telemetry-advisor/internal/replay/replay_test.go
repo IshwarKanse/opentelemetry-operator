@@ -359,7 +359,6 @@ func TestRun_EngineErrors(t *testing.T) {
 	trace.Spec.Policy.Log = nil
 	trace.Spec.Policy.Trace = &v1alpha1.TraceTarget{
 		Match: []v1alpha1.Matcher{{TraceField: "name", Exact: new("GET /healthz")}},
-		Keep:  &v1alpha1.TraceKeep{Percentage: 0},
 	}
 	unrenderable := logPolicy(v1alpha1.Matcher{LogField: "body", Contains: new("healthz")})
 	unrenderable.Spec.Policy.Log.Keep = "10%"
@@ -370,7 +369,7 @@ func TestRun_EngineErrors(t *testing.T) {
 		want   string
 	}{
 		"cancelled":    {ctx: cancelled, policy: logPolicy(v1alpha1.Matcher{LogField: "body", Contains: new("healthz")}), want: "cancel"},
-		"trace":        {ctx: context.Background(), policy: trace, want: "not implemented"},
+		"trace":        {ctx: context.Background(), policy: trace, want: "render"},
 		"unrenderable": {ctx: context.Background(), policy: unrenderable, want: "render"},
 	} {
 		t.Run(name, func(t *testing.T) {

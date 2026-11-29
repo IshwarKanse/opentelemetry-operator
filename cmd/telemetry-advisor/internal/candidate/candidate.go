@@ -31,7 +31,14 @@ const (
 // namespace, and keeps the records that the protection rules protect. It is named
 // advisor-<fingerprint>, targets the collector by name, and matches the finding's matchers
 // followed by the exclusions of the rules.
+//
+// For a trace finding, the policy drops the spans that the finding's matchers select (keep
+// percentage 0) and carries no exclusions: no matcher can tell the spans of a trace with an error
+// from the others, so the replay rejects a policy that would drop them.
 func Policy(f analyze.Finding, collector, namespace string, r protect.Rules) v1alpha1.TelemetryPolicy {
+	if f.Signal == analyze.SignalTraces {
+		return tracePolicy(f, collector, namespace)
+	}
 	name := namePrefix + f.Fingerprint
 	exclusions := r.Exclusions(f.HasSeverity)
 	match := make([]v1alpha1.Matcher, 0, len(f.Match)+len(exclusions))
@@ -49,6 +56,29 @@ func Policy(f analyze.Finding, collector, namespace string, r protect.Rules) v1a
 				ID:   name,
 				Name: f.Title,
 				Log:  &v1alpha1.LogTarget{Match: match, Keep: "none"},
+			},
+		},
+	}
+}
+
+// tracePolicy returns the policy of a trace finding: named advisor-<fingerprint>, targeting the
+// collector by name, matching the finding's matchers and keeping none of the spans they select.
+func tracePolicy(f analyze.Finding, collector, namespace string) v1alpha1.TelemetryPolicy {
+	name := namePrefix + f.Fingerprint
+	match := make([]v1alpha1.Matcher, 0, len(f.Match))
+	for i := range f.Match {
+		match = append(match, *f.Match[i].DeepCopy())
+	}
+
+	return v1alpha1.TelemetryPolicy{
+		TypeMeta:   metav1.TypeMeta{APIVersion: v1alpha1.GroupVersion.String(), Kind: kind},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: v1alpha1.TelemetryPolicySpec{
+			TargetRefs: []v1alpha1.TelemetryTargetRef{{Name: collector}},
+			Policy: v1alpha1.PolicySpec{
+				ID:    name,
+				Name:  f.Title,
+				Trace: &v1alpha1.TraceTarget{Match: match, Keep: &v1alpha1.TraceKeep{Percentage: 0}},
 			},
 		},
 	}
