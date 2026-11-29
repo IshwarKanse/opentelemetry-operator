@@ -249,14 +249,11 @@ func runOperator(cfg config.Config, configFile string, opts zap.Options, feature
 		}
 	}
 
-	switch {
-	case !featuregate.EnableTelemetryAdvisor.IsEnabled():
-		setupLog.Info("TelemetryAdvisor feature is disabled")
-	case result.Config.CollectorAvailability != collector.Available:
-		// The TelemetryAdvisor reconciler watches collectors, so it needs their CRDs.
-		setupLog.Info("TelemetryAdvisor feature is enabled, but the OpenTelemetryCollector CRDs are not available; not starting the TelemetryAdvisor controller")
-	default:
-		setupLog.Info("TelemetryAdvisor feature is enabled")
+	// The TelemetryAdvisor reconciler needs the feature gate, the collector CRDs, which it watches,
+	// and permission to manage the Roles and RoleBindings it owns.
+	advisorEnabled, advisorReason := controllers.TelemetryAdvisorControllerEnabled(result.Config)
+	setupLog.Info(advisorReason)
+	if advisorEnabled {
 		err := controllers.NewTelemetryAdvisorReconciler(
 			mgr.GetClient(),
 			mgr.GetScheme(),

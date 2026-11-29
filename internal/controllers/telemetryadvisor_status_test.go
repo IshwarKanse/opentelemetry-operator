@@ -24,6 +24,8 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
+	autodetectcollector "github.com/open-telemetry/opentelemetry-operator/internal/autodetect/collector"
+	"github.com/open-telemetry/opentelemetry-operator/internal/autodetect/rbac"
 	"github.com/open-telemetry/opentelemetry-operator/internal/config"
 )
 
@@ -290,4 +292,44 @@ func TestModelReadyCondition(t *testing.T) {
 			assert.Contains(t, condition.Message, tc.message)
 		})
 	}
+}
+
+func TestTelemetryAdvisorControllerEnabled(t *testing.T) {
+	usable := func() config.Config {
+		cfg := config.New()
+		cfg.CollectorAvailability = autodetectcollector.Available
+		cfg.Internal.CreateNamespacedRBACPermissions = rbac.Available
+		return cfg
+	}
+
+	t.Run("gate disabled", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, false)
+		enabled, reason := TelemetryAdvisorControllerEnabled(usable())
+		assert.False(t, enabled)
+		assert.Contains(t, reason, "disabled")
+	})
+	t.Run("no collector CRDs", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		cfg := usable()
+		cfg.CollectorAvailability = autodetectcollector.NotAvailable
+		enabled, reason := TelemetryAdvisorControllerEnabled(cfg)
+		assert.False(t, enabled)
+		assert.Contains(t, reason, "OpenTelemetryCollector CRDs")
+	})
+	t.Run("operator cannot manage Roles", func(t *testing.T) {
+		// The controller owns Roles and RoleBindings: without list and watch on them its informers
+		// never sync, and the manager, and so the operator, would exit.
+		setTelemetryAdvisorGate(t, true)
+		cfg := usable()
+		cfg.Internal.CreateNamespacedRBACPermissions = rbac.NotAvailable
+		enabled, reason := TelemetryAdvisorControllerEnabled(cfg)
+		assert.False(t, enabled)
+		assert.Contains(t, reason, "cannot manage Roles")
+	})
+	t.Run("enabled", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		enabled, reason := TelemetryAdvisorControllerEnabled(usable())
+		assert.True(t, enabled)
+		assert.Equal(t, "TelemetryAdvisor feature is enabled", reason)
+	})
 }

@@ -13,7 +13,7 @@ import (
 
 // Role returns the Role of the advisor, in its namespace. It allows the advisor to:
 //   - read the collectors it analyzes, the policies already applied to them and its own advisor;
-//   - write its status fields (findings, recordsSampled, lastAnalysis) in the advisor's status;
+//   - write its status fields (findings, recordsSampled, lastAnalysis) in its own advisor's status;
 //   - manage the TelemetryRecommendations it publishes;
 //   - read the Secret that holds the model API key, only when params.ModelCredentialsAllowed: the
 //     Secret named by spec.model.credentialsSecret exists and carries ModelCredentialsLabel set to
@@ -26,9 +26,11 @@ func Role(params Params) *rbacv1.Role {
 			Verbs:     []string{"get", "list", "watch"},
 		},
 		{
-			APIGroups: []string{"opentelemetry.io"},
-			Resources: []string{"telemetryadvisors/status"},
-			Verbs:     []string{"patch", "update"},
+			// Only the advisor's own status.
+			APIGroups:     []string{"opentelemetry.io"},
+			Resources:     []string{"telemetryadvisors/status"},
+			ResourceNames: []string{params.TelemetryAdvisor.Name},
+			Verbs:         []string{"patch", "update"},
 		},
 		{
 			APIGroups: []string{"opentelemetry.io"},

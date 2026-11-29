@@ -191,9 +191,10 @@ func TestRole_WithoutModelSecret(t *testing.T) {
 			Verbs:     []string{"get", "list", "watch"},
 		},
 		{
-			APIGroups: []string{"opentelemetry.io"},
-			Resources: []string{"telemetryadvisors/status"},
-			Verbs:     []string{"patch", "update"},
+			APIGroups:     []string{"opentelemetry.io"},
+			Resources:     []string{"telemetryadvisors/status"},
+			ResourceNames: []string{"advisor"},
+			Verbs:         []string{"patch", "update"},
 		},
 		{
 			APIGroups: []string{"opentelemetry.io"},
