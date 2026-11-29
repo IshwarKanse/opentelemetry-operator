@@ -206,13 +206,53 @@ func (t *transport) post(ctx context.Context, header http.Header, body any) ([]b
 		if detail := t.errorDetail(failed); detail != "" {
 			msg += ": " + detail
 		}
-		return nil, errors.New(msg)
+		return nil, &StatusError{StatusCode: resp.StatusCode, message: msg}
 	}
 	reply, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes))
 	if err != nil {
 		return nil, newTransportError(err)
 	}
 	return reply, nil
+}
+
+// StatusError is an answer of the model endpoint with a status other than 2xx. Its message
+// carries only the status and the type and message of the provider's error envelope.
+type StatusError struct {
+	StatusCode int
+	message    string
+}
+
+func (e *StatusError) Error() string { return e.message }
+
+// IsUnavailable reports whether err means that every further call would fail the same way: the
+// endpoint refused the key (401 or 403), or the round trip failed (unreachable, closed, timed out
+// or canceled).
+func IsUnavailable(err error) bool {
+	if status, ok := errors.AsType[*StatusError](err); ok {
+		return status.StatusCode == http.StatusUnauthorized || status.StatusCode == http.StatusForbidden
+	}
+	_, ok := errors.AsType[*transportError](err)
+	return ok
+}
+
+// scrubbed returns a parsed reply r without the key, or err.
+func (t *transport) scrubbed(r Response, err error) (Response, error) {
+	if err != nil {
+		return Response{}, err
+	}
+	return t.scrub(r), nil
+}
+
+// scrub removes the key from a reply, in case the model echoes it: the title and the explanation
+// get a placeholder, and a regex that holds the key is dropped, since it is no usable regex.
+func (t *transport) scrub(r Response) Response {
+	key := *t.key
+	r.Title = strings.ReplaceAll(r.Title, key, redacted)
+	r.Explanation = strings.ReplaceAll(r.Explanation, key, redacted)
+	if strings.Contains(r.Regex, key) {
+		r.Regex = ""
+	}
+	return r
 }
 
 // errorEnvelope is the error body both protocols use: {"error":{"type","message"}}.

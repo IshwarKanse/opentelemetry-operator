@@ -42,7 +42,7 @@ const (
 	testCollector = "gw"
 )
 
-var sixHours = Scale{SamplePercent: 1, Window: 6 * time.Hour, LogRecords: 1000, Spans: 50}
+var sixHours = Scale{SamplePercent: 1, Window: 6 * time.Hour, Receiving: 6 * time.Hour, LogRecords: 1000, Spans: 50}
 
 func testScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()

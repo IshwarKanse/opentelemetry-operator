@@ -84,5 +84,5 @@ func (c *openaiClient) Describe(ctx context.Context, r Request) (Response, error
 	if choice.Message.Content == nil {
 		return Response{}, errors.New("model response has no text")
 	}
-	return parseReply(*choice.Message.Content)
+	return c.scrubbed(parseReply(*choice.Message.Content))
 }

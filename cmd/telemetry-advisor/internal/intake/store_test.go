@@ -308,3 +308,27 @@ func TestStore_SetWindow(t *testing.T) {
 		assert.Equal(t, 6*time.Hour, s.window)
 	}
 }
+
+func TestStore_FirstReceivedStaysUnderCapPressure(t *testing.T) {
+	clk := &clock{t: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	start := clk.now()
+	s := NewStoreWith(StoreOptions{Window: 6 * time.Hour, MaxLogRecords: 2, MaxSpans: 2, Now: clk.now})
+	for range 10 {
+		s.AddLogs("gw", logsWithBodies("a", "b"))
+		clk.advance(time.Minute)
+	}
+
+	sample := s.Snapshot("gw")
+
+	assert.Equal(t, start.Add(8*time.Minute), sample.Since, "the cap moves the start of the sample")
+	assert.Equal(t, start, sample.FirstReceived, "but not when the store first received")
+	assert.Equal(t, clk.now(), s.Snapshot("unknown").FirstReceived, "a collector the store never received from starts now")
+}
+
+func TestNewStoreWith_Defaults(t *testing.T) {
+	s := NewStoreWith(StoreOptions{})
+	assert.Equal(t, 6*time.Hour, s.window)
+	assert.Equal(t, MaxLogRecords, s.maxLogRecords)
+	assert.Equal(t, MaxSpans, s.maxSpans)
+	assert.NotNil(t, s.now)
+}

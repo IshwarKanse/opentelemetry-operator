@@ -322,8 +322,13 @@ func TestPass_ModelErrorFallsBackToRuleBasedText(t *testing.T) {
 	assert.NotContains(t, rec.Annotations, v1alpha1.AdvisorAnnotationDescribedFingerprint)
 	assert.Contains(t, logs.String(), "model endpoint returned status 500")
 
-	// A later pass asks again.
+	// A pass after the backoff asks again (R62).
 	failing.Store(false)
+	calls := srv.calls.Load()
+	for range describeBackoffPasses {
+		a.pass(context.Background())
+	}
+	assert.Equal(t, calls, srv.calls.Load(), "no call during the backoff")
 	a.pass(context.Background())
 	assert.Equal(t, modelTitle, probeRecommendation(t, c).Spec.Title)
 }

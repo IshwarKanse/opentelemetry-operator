@@ -45,6 +45,10 @@ type Sample struct {
 	// the store received from the collector, and the arrival of the newest batch that a cap
 	// evicted, wholly or in part.
 	Since time.Time
+	// FirstReceived is when the store first received from the collector, which no cap moves: how
+	// long the advisor has been receiving from it. For a collector the store holds nothing of, it
+	// is when the snapshot was taken.
+	FirstReceived time.Time
 }
 
 // Store keeps the log records and spans that each collector sent within a window, by the time
@@ -86,14 +90,37 @@ type traceBatch struct {
 // NewStore returns a store that keeps the telemetry of the last window. A window that is zero
 // or negative is the advisor's default window, as AdvisorSampling.EffectiveWindow returns.
 func NewStore(window time.Duration) *Store {
-	if window <= 0 {
-		window = v1alpha1.DefaultAdvisorSamplingWindow
+	return NewStoreWith(StoreOptions{Window: window})
+}
+
+// StoreOptions are the window, limits and clock of a store. A zero field takes its default: the
+// advisor's default window, MaxLogRecords, MaxSpans and time.Now.
+type StoreOptions struct {
+	Window        time.Duration
+	MaxLogRecords int
+	MaxSpans      int
+	Now           func() time.Time
+}
+
+// NewStoreWith returns a store with the options o.
+func NewStoreWith(o StoreOptions) *Store {
+	if o.Window <= 0 {
+		o.Window = v1alpha1.DefaultAdvisorSamplingWindow
+	}
+	if o.MaxLogRecords <= 0 {
+		o.MaxLogRecords = MaxLogRecords
+	}
+	if o.MaxSpans <= 0 {
+		o.MaxSpans = MaxSpans
+	}
+	if o.Now == nil {
+		o.Now = time.Now
 	}
 	return &Store{
-		window:        window,
-		maxLogRecords: MaxLogRecords,
-		maxSpans:      MaxSpans,
-		now:           time.Now,
+		window:        o.Window,
+		maxLogRecords: o.MaxLogRecords,
+		maxSpans:      o.MaxSpans,
+		now:           o.Now,
 		collectors:    map[string]*collectorData{},
 	}
 }
@@ -194,13 +221,14 @@ func (s *Store) Snapshot(collector string) Sample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	sample := Sample{Logs: plog.NewLogs(), Traces: ptrace.NewTraces(), Since: now}
+	sample := Sample{Logs: plog.NewLogs(), Traces: ptrace.NewTraces(), Since: now, FirstReceived: now}
 	c, ok := s.collectors[collector]
 	if !ok {
 		return sample
 	}
 	s.expire(c, now)
 	sample.Since = s.since(c, now)
+	sample.FirstReceived = c.first
 	// Both signals start at Since, though the store may hold older records of the signal that
 	// a cap did not evict.
 	for _, batch := range c.logs {

@@ -126,7 +126,7 @@ type measurer struct {
 }
 
 // dropped returns the number of records that the filter processor of policy dropped, and false
-// when the collector's metrics could not be read.
+// when the collector's metrics could not be read or hold no series of that processor.
 func (m *measurer) dropped(policy string) (int64, bool) {
 	if !m.read {
 		m.read = true
@@ -138,5 +138,15 @@ func (m *measurer) dropped(policy string) (int64, bool) {
 	if m.err != nil {
 		return 0, false
 	}
-	return m.counts[ProcessorID(policy)], true
+	id := ProcessorID(policy)
+	dropped, ok := m.counts[id]
+	if !ok {
+		m.log.V(1).Info("the collector's metrics have no series for the policy's processor; keeping the measured drops",
+			"policy", policy,
+			"metrics", []string{MetricLogsFiltered, MetricLogsFiltered + counterSuffix, MetricSpansFiltered, MetricSpansFiltered + counterSuffix},
+			"labels", []string{LabelFilter, LabelProcessor},
+			"processor", id)
+		return 0, false
+	}
+	return dropped, true
 }

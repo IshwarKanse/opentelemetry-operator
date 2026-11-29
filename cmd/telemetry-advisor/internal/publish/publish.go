@@ -50,9 +50,9 @@ const (
 	// StalePassesToDelete is the number of consecutive passes without its finding after which a
 	// recommendation is deleted.
 	StalePassesToDelete = 2
-	// MinStaleCoverage is how long a pass's sample must cover, or the whole window when that is
-	// shorter, for the pass to make a recommendation stale: a shorter sample may simply not hold
-	// its finding yet, as after the advisor restarts.
+	// MinStaleCoverage is how long the advisor must have been receiving from a collector, or the
+	// whole window when that is shorter, for a pass to make a recommendation stale: a shorter
+	// sample may simply not hold its finding yet, as after the advisor restarts.
 	MinStaleCoverage = 15 * time.Minute
 	// ReasonProtectedSkipped is the reason a replay that left protected records out is not
 	// published: the replay cannot prove that the policy keeps them.
@@ -87,8 +87,13 @@ type Scale struct {
 	// SamplePercent is the percent of the telemetry that the collectors' tap samples.
 	SamplePercent int32
 	// Window is the time that the sample covers: at most the advisor's window, less until the
-	// advisor has received for that long. The estimates scale by it.
+	// advisor has received for that long, or when the store's caps evicted older records. The
+	// estimates scale by it.
 	Window time.Duration
+	// Receiving is how long the advisor has been receiving from the collector, which no cap
+	// shortens. Below MinStaleCoverage (or the window), the pass makes nothing stale; zero, as
+	// when it is unknown, makes nothing stale either.
+	Receiving time.Duration
 	// LogRecords and Spans are the numbers of log records and spans of the collector that the
 	// pass analyzed.
 	LogRecords int64
@@ -156,9 +161,10 @@ func Sync(ctx context.Context, c client.Client, adv v1alpha1.TelemetryAdvisor, c
 //     recommendation returns to Proposed.
 //   - A recommendation whose finding is not published in this pass becomes Stale, unless it is
 //     Applied or was Applied until this pass, and is deleted after StalePassesToDelete
-//     consecutive such passes. A pass whose sample covers less than MinStaleCoverage (or the
-//     advisor's window, when shorter) makes nothing stale, and neither does an item whose replay
-//     ended in replay.ReasonEngineError for its own recommendation: those are left untouched.
+//     consecutive such passes. A pass of a collector that the advisor has been receiving from
+//     for less than MinStaleCoverage (or the advisor's window, when shorter) makes nothing
+//     stale, and neither does an item whose replay ended in replay.ReasonEngineError for its own
+//     recommendation: those are left untouched.
 //   - It updates the findings, recordsSampled and lastAnalysis of the collector's entry in the
 //     advisor's status.collectors, when there is one.
 //
@@ -190,8 +196,10 @@ func (p *Publisher) Sync(ctx context.Context, adv v1alpha1.TelemetryAdvisor, col
 		exists[name] = true
 	}
 	// held are the recommendations that this pass must not make stale: those of the findings
-	// whose replay failed in the engine, or all of them when the sample is too short.
-	short := scale.window() < min(MinStaleCoverage, adv.Spec.Sampling.EffectiveWindow())
+	// whose replay failed in the engine, or all of them when the advisor has not been receiving
+	// from the collector for long. The sample's own span is no guide: under load, the store's
+	// caps keep it short however long the advisor has been receiving.
+	short := scale.Receiving < min(MinStaleCoverage, adv.Spec.Sampling.EffectiveWindow())
 	held := map[string]bool{}
 	for _, item := range items {
 		if item.Replay.Reason == replay.ReasonEngineError {
@@ -199,7 +207,7 @@ func (p *Publisher) Sync(ctx context.Context, adv v1alpha1.TelemetryAdvisor, col
 		}
 	}
 	if short {
-		log.V(1).Info("the sample is too short to make recommendations stale", "covered", scale.window().String())
+		log.V(1).Info("receiving for too short a time to make recommendations stale", "receiving", scale.Receiving.String())
 	}
 	published := map[string]bool{}
 	for _, item := range Select(adv, items) {

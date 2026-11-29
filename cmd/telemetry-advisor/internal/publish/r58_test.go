@@ -35,7 +35,7 @@ func staleTarget(t *testing.T, adv v1alpha1.TelemetryAdvisor) (p *Publisher, rec
 	t.Helper()
 	c := newTestClient(t, &adv)
 	p = publisher(t, c, "")
-	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{item(t, fingerprint(1), 100, 10)}, Scale{SamplePercent: 1, Window: adv.Spec.Sampling.EffectiveWindow()}))
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{item(t, fingerprint(1), 100, 10)}, Scale{SamplePercent: 1, Window: adv.Spec.Sampling.EffectiveWindow(), Receiving: adv.Spec.Sampling.EffectiveWindow()}))
 	return p, func() v1alpha1.TelemetryRecommendation { return getRec(t, c, fingerprint(1)) }
 }
 
@@ -44,9 +44,9 @@ func TestSync_ShortPassDoesNotStale(t *testing.T) {
 	p, rec := staleTarget(t, adv)
 	before := rec()
 
-	// 14m59s is under min(15m, 6h): the pass is too short to call a finding gone.
+	// Receiving for 14m59s is under min(15m, 6h): too short to call a finding gone (R58, R61).
 	for range 3 {
-		require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 15*time.Minute - time.Second}))
+		require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 15*time.Minute - time.Second, Receiving: 15*time.Minute - time.Second}))
 	}
 
 	after := rec()
@@ -54,18 +54,18 @@ func TestSync_ShortPassDoesNotStale(t *testing.T) {
 	assert.NotContains(t, after.Annotations, AnnotationStalePasses)
 	assert.Equal(t, before.ResourceVersion, after.ResourceVersion, "left untouched")
 
-	// A pass that covers 15m stales it.
-	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 15 * time.Minute}))
+	// After receiving for 15m, a pass stales it.
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 15 * time.Minute, Receiving: 15 * time.Minute}))
 	assert.Equal(t, v1alpha1.RecommendationStateStale, rec().Status.State)
 }
 
 func TestSync_ShortPassKeepsTheStaleCount(t *testing.T) {
 	adv := *advisor(testCollector)
 	p, rec := staleTarget(t, adv)
-	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 6 * time.Hour}))
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 6 * time.Hour, Receiving: 6 * time.Hour}))
 	require.Equal(t, "1", rec().Annotations[AnnotationStalePasses])
 
-	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: time.Minute}))
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: time.Minute, Receiving: time.Minute}))
 
 	got := rec()
 	assert.Equal(t, v1alpha1.RecommendationStateStale, got.Status.State, "not deleted by a short pass")
@@ -78,7 +78,7 @@ func TestSync_ShortWindowIsNotAShortPass(t *testing.T) {
 	adv.Spec.Sampling.Window = metav1.Duration{Duration: 5 * time.Minute}
 	p, rec := staleTarget(t, adv)
 
-	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 5 * time.Minute}))
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, Window: 5 * time.Minute, Receiving: 5 * time.Minute}))
 
 	assert.Equal(t, v1alpha1.RecommendationStateStale, rec().Status.State)
 }
@@ -87,7 +87,7 @@ func TestSync_EngineErrorDoesNotStale(t *testing.T) {
 	adv := *advisor(testCollector)
 	c := newTestClient(t, &adv)
 	p := publisher(t, c, "")
-	full := Scale{SamplePercent: 1, Window: 6 * time.Hour}
+	full := Scale{SamplePercent: 1, Window: 6 * time.Hour, Receiving: 6 * time.Hour}
 	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{item(t, fingerprint(1), 100, 10), item(t, fingerprint(2), 50, 5)}, full))
 	// fingerprint(1) has one stale pass already.
 	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{item(t, fingerprint(2), 50, 5)}, full))
@@ -115,7 +115,7 @@ func TestSync_OtherRejectionsStillStale(t *testing.T) {
 	rejected := item(t, fingerprint(1), 100, 10)
 	rejected.Replay = replay.Result{RecordsIn: 1000, Dropped: 600, ProtectedDropped: 1, Reason: replay.ReasonProtectedDropped}
 
-	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{rejected}, Scale{SamplePercent: 1, Window: 6 * time.Hour}))
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{rejected}, Scale{SamplePercent: 1, Window: 6 * time.Hour, Receiving: 6 * time.Hour}))
 
 	assert.Equal(t, v1alpha1.RecommendationStateStale, rec().Status.State)
 }

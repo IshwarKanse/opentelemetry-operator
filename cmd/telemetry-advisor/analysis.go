@@ -45,6 +45,9 @@ const (
 	maxModelRegexRunes = 1000
 	// minCoveredWindow is the least time that the estimates take a sample to cover.
 	minCoveredWindow = time.Minute
+	// describeBackoffPasses is how many passes skip the model for a finding after its description
+	// failed: a failing call is retried at most once every describeBackoffPasses+1 passes.
+	describeBackoffPasses = 6
 
 	// The resource attributes that name a finding's workload in its matchers.
 	containerAttribute = "k8s.container.name"
@@ -127,6 +130,18 @@ type analyzer struct {
 	now func() time.Time
 	// runReplay replays a candidate policy: replay.Run.
 	runReplay func(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r protect.Rules) replay.Result
+	// started is when the analyzer started: the advisor has been receiving from a collector at
+	// most since then.
+	started time.Time
+
+	// passes counts the passes, the current one included.
+	passes int
+	// describeRetry holds, by recommendation name, the first pass that may ask the model again
+	// about a finding whose description failed. It lives in memory: a restart resets it.
+	describeRetry map[string]int
+	// modelUnavailable is set for the rest of a pass once the model refused the key or could not
+	// be reached.
+	modelUnavailable bool
 
 	// replayMu runs one replay at a time: the engine runs one pass at a time, and a caller waits
 	// only a few seconds for its turn.
@@ -147,6 +162,8 @@ func newAnalyzer(c client.Client, store *intake.Store, opts options, logger logr
 		newModel:      model.New,
 		now:           time.Now,
 		runReplay:     replay.Run,
+		started:       time.Now(),
+		describeRetry: map[string]int{},
 		noModelLogged: map[string]bool{},
 	}
 }
@@ -155,6 +172,13 @@ func newAnalyzer(c client.Client, store *intake.Store, opts options, logger logr
 // recommendations. A collector whose analysis fails or panics is logged, and the pass goes on
 // with the next one.
 func (a *analyzer) pass(ctx context.Context) {
+	a.passes++
+	a.modelUnavailable = false
+	for key, retry := range a.describeRetry {
+		if retry <= a.passes {
+			delete(a.describeRetry, key)
+		}
+	}
 	var adv v1alpha1.TelemetryAdvisor
 	if err := a.client.Get(ctx, client.ObjectKey{Namespace: a.namespace, Name: a.name}, &adv); err != nil {
 		a.logger.Error(err, "could not read the TelemetryAdvisor; skipping this analysis pass")
@@ -199,9 +223,18 @@ func (a *analyzer) analyzeCollector(ctx context.Context, adv v1alpha1.TelemetryA
 	}()
 	log := a.logger.WithValues("collector", collector)
 	sample := a.store.Snapshot(collector)
+	now := a.now()
+	receivingSince := sample.FirstReceived
+	if a.started.After(receivingSince) {
+		receivingSince = a.started
+	}
 	scale := publish.Scale{
 		SamplePercent: adv.Spec.Sampling.EffectivePercent(),
-		Window:        coveredWindow(a.now().Sub(sample.Since), adv.Spec.Sampling.EffectiveWindow()),
+		// The estimates scale by what the sample covers, which the store's caps may shorten;
+		// whether the pass may make recommendations stale depends on how long the advisor has
+		// been receiving from the collector.
+		Window:    coveredWindow(now.Sub(sample.Since), adv.Spec.Sampling.EffectiveWindow()),
+		Receiving: max(now.Sub(receivingSince), 0),
 	}
 	var findings []analyze.Finding
 	for _, signal := range telemetrypolicy.AdvisorSignals(adv) {
@@ -224,11 +257,12 @@ func (a *analyzer) analyzeCollector(ctx context.Context, adv v1alpha1.TelemetryA
 	if err != nil {
 		return err
 	}
-	stats.modelCalls = a.describe(ctx, adv, rules, sample, items, existing, describer, log)
+	stats.modelCalls = a.describe(ctx, adv, rules, collector, sample, items, existing, describer)
 	log.Info("analyzed the sampled telemetry",
 		"logRecords", scale.LogRecords,
 		"spans", scale.Spans,
 		"covered", scale.Window.String(),
+		"receiving", scale.Receiving.String(),
 		"findings", stats.findings,
 		"accepted", stats.accepted,
 		"rejected", stats.rejected,
@@ -311,8 +345,11 @@ func (a *analyzer) replay(ctx context.Context, p v1alpha1.TelemetryPolicy, s int
 // tighter regex that the recommendation's policy holds is tried again on this sample; no model
 // call is made for it. Otherwise, with a model, describe asks the model, at most once per item
 // with describeTimeout. An item whose description fails keeps the zero description, so that
-// Sync writes the rule-based text.
-func (a *analyzer) describe(ctx context.Context, adv v1alpha1.TelemetryAdvisor, rules protect.Rules, sample intake.Sample, items []publish.Item, existing map[string]v1alpha1.TelemetryRecommendation, describer model.Client, log logr.Logger) int {
+// Sync writes the rule-based text, and the model is not asked about it again for the next
+// describeBackoffPasses passes. Once the model refuses the key or cannot be reached, no call is
+// made for the rest of the pass.
+func (a *analyzer) describe(ctx context.Context, adv v1alpha1.TelemetryAdvisor, rules protect.Rules, collector string, sample intake.Sample, items []publish.Item, existing map[string]v1alpha1.TelemetryRecommendation, describer model.Client) int {
+	log := a.logger.WithValues("collector", collector)
 	includeSamples := adv.Spec.Evidence.IncludeSamples == nil || *adv.Spec.Evidence.IncludeSamples
 	calls := 0
 	for i := range items {
@@ -328,7 +365,12 @@ func (a *analyzer) describe(ctx context.Context, adv v1alpha1.TelemetryAdvisor, 
 			a.tighten(ctx, item, sample, rules)
 			continue
 		}
-		if describer == nil || calls == publish.MaxRecommendations || ctx.Err() != nil {
+		key := publish.Name(collector, fp)
+		if describer == nil || a.modelUnavailable || calls == publish.MaxRecommendations || ctx.Err() != nil {
+			continue
+		}
+		if retry, ok := a.describeRetry[key]; ok && a.passes < retry {
+			log.V(1).Info("not asking the model again yet about a finding whose description failed", "fingerprint", fp, "retryPass", retry, "pass", a.passes)
 			continue
 		}
 		calls++
@@ -337,9 +379,16 @@ func (a *analyzer) describe(ctx context.Context, adv v1alpha1.TelemetryAdvisor, 
 		cancel()
 		if err != nil {
 			// The model client's errors hold neither the key nor the endpoint.
+			a.describeRetry[key] = a.passes + describeBackoffPasses + 1
+			if model.IsUnavailable(err) {
+				a.modelUnavailable = true
+				log.Info("the model is unavailable; describing the remaining findings by rule in this pass", "fingerprint", fp, "error", err.Error())
+				continue
+			}
 			log.Info("the model could not describe a finding; using the rule-based text", "fingerprint", fp, "error", err.Error())
 			continue
 		}
+		delete(a.describeRetry, key)
 		item.Describe = resp
 		a.tighten(ctx, item, sample, rules)
 	}

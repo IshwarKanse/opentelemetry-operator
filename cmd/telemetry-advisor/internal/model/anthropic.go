@@ -102,5 +102,5 @@ func (c *anthropicClient) Describe(ctx context.Context, r Request) (Response, er
 	if text.Len() == 0 {
 		return Response{}, errors.New("model response has no text")
 	}
-	return parseReply(text.String())
+	return c.scrubbed(parseReply(text.String()))
 }
