@@ -7,15 +7,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 )
 
 func TestDescribe_ScrubsTheKeyFromAReply(t *testing.T) {
@@ -101,4 +105,102 @@ func TestIsUnavailable(t *testing.T) {
 	assert.False(t, IsUnavailable(err))
 	assert.False(t, IsUnavailable(nil))
 	assert.False(t, IsUnavailable(errors.New(strings.Repeat("x", 3))))
+}
+
+// longKey is a made-up key as long as a real Anthropic key (108 characters) and longer, with no
+// repeated 16-character fragment, so that a fragment found in an output can only come from it.
+func longKey() string {
+	var b strings.Builder
+	b.WriteString("sk-test-")
+	for i := 0; b.Len() < 120; i++ {
+		fmt.Fprintf(&b, "%03dq", i)
+	}
+	return b.String()
+}
+
+// assertNoKeyFragment fails when s holds 16 or more consecutive characters of key.
+func assertNoKeyFragment(t *testing.T, s, key string) {
+	t.Helper()
+	for i := 0; i+16 <= len(key); i++ {
+		if strings.Contains(s, key[i:i+16]) {
+			assert.Failf(t, "a fragment of the key leaked", "%q holds %q", s, key[i:i+16])
+			return
+		}
+	}
+}
+
+func longKeyClient(t *testing.T, protocol, endpoint, key string) Client {
+	t.Helper()
+	c, err := New(&v1alpha1.AdvisorModel{Protocol: protocol, Endpoint: endpoint, Name: "test-model", CredentialsSecret: "model-key"}, key)
+	require.NoError(t, err)
+	return c
+}
+
+func describeWithKey(t *testing.T, protocol, key, reply string) (Response, error) {
+	t.Helper()
+	srv := stub(t, http.StatusOK, envelope(t, protocol, reply), nil)
+	return longKeyClient(t, protocol, srv.URL, key).Describe(context.Background(), sampleRequest())
+}
+
+func TestDescribe_ScrubsAKeyThatStraddlesTheCuts(t *testing.T) {
+	key := longKey()
+	require.GreaterOrEqual(t, len(key), 108)
+	for _, protocol := range []string{ProtocolAnthropic, ProtocolOpenAI} {
+		t.Run(protocol, func(t *testing.T) {
+			// The key starts before the 60-rune title cut and the 300-rune explanation cut and
+			// ends after them.
+			reply, err := json.Marshal(map[string]string{
+				"title":       strings.Repeat("T", 30) + key + " tail",
+				"explanation": strings.Repeat("E", 250) + key + " tail",
+				"risk":        "Low",
+				"regex":       "^GET " + key,
+			})
+			require.NoError(t, err)
+
+			resp, err := describeWithKey(t, protocol, key, string(reply))
+
+			require.NoError(t, err)
+			assert.Equal(t, strings.Repeat("T", 30)+"[redacted] tail", resp.Title)
+			assert.Equal(t, strings.Repeat("E", 250)+"[redacted] tail", resp.Explanation)
+			assert.Empty(t, resp.Regex)
+			for _, field := range []string{resp.Title, resp.Explanation, resp.Risk, resp.Regex} {
+				assertNoKeyFragment(t, field, key)
+			}
+		})
+	}
+}
+
+func TestDescribe_KeyAsRiskStaysOutOfTheError(t *testing.T) {
+	key := longKey()
+	for name, risk := range map[string]string{"whole key": key, "key prefix": key[:50], "key inside": "very " + key + " risky"} {
+		t.Run(name, func(t *testing.T) {
+			reply, err := json.Marshal(map[string]string{"title": "a", "explanation": "b", "risk": risk, "regex": ""})
+			require.NoError(t, err)
+
+			_, err = describeWithKey(t, ProtocolAnthropic, key, string(reply))
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "model reply has risk")
+			assertNoKeyFragment(t, err.Error(), key)
+		})
+	}
+}
+
+func TestDescribe_BadRiskQuotesAShortPrefix(t *testing.T) {
+	_, err := describeReply(t, ProtocolAnthropic, `{"title":"a","explanation":"b","risk":"`+strings.Repeat("x", 100)+`","regex":""}`)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), strings.Repeat("x", 15))
+	assert.NotContains(t, err.Error(), strings.Repeat("x", 16))
+}
+
+func TestDescribe_KeyAsUnknownFieldStaysOutOfTheError(t *testing.T) {
+	key := longKey()
+	reply := `{"title":"a","explanation":"b","risk":"Low","regex":"",` + strconv.Quote(key) + `:"x"}`
+
+	_, err := describeWithKey(t, ProtocolOpenAI, key, reply)
+
+	require.Error(t, err)
+	assert.Equal(t, "model reply has fields other than title, explanation, risk, regex", err.Error())
+	assertNoKeyFragment(t, err.Error(), key)
 }

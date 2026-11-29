@@ -40,6 +40,9 @@ const (
 
 	maxTitleRunes       = 60
 	maxExplanationRunes = 300
+	// maxQuotedRunes is the most characters of model output that an error quotes: fewer than any
+	// fragment of a key worth hiding.
+	maxQuotedRunes = 15
 
 	// maxReplyTokens is the max_tokens of a request to either protocol.
 	maxReplyTokens = 2048
@@ -235,26 +238,6 @@ func IsUnavailable(err error) bool {
 	return ok
 }
 
-// scrubbed returns a parsed reply r without the key, or err.
-func (t *transport) scrubbed(r Response, err error) (Response, error) {
-	if err != nil {
-		return Response{}, err
-	}
-	return t.scrub(r), nil
-}
-
-// scrub removes the key from a reply, in case the model echoes it: the title and the explanation
-// get a placeholder, and a regex that holds the key is dropped, since it is no usable regex.
-func (t *transport) scrub(r Response) Response {
-	key := *t.key
-	r.Title = strings.ReplaceAll(r.Title, key, redacted)
-	r.Explanation = strings.ReplaceAll(r.Explanation, key, redacted)
-	if strings.Contains(r.Regex, key) {
-		r.Regex = ""
-	}
-	return r
-}
-
 // errorEnvelope is the error body both protocols use: {"error":{"type","message"}}.
 type errorEnvelope struct {
 	Error *struct {
@@ -314,19 +297,39 @@ type reply struct {
 	Regex       string `json:"regex"`
 }
 
+// errUnknownFields is the error of a reply with other keys than the four. The decoder's own
+// error would quote the key's name, which is model output.
+var errUnknownFields = errors.New("model reply has fields other than title, explanation, risk, regex")
+
 // parseReply turns the model's text into a Response. The text must be exactly one JSON
 // object with no keys beyond the four, optionally wrapped in one Markdown code fence.
-func parseReply(text string) (Response, error) {
+//
+// In case the model echoes the API key, the key is removed from every field before any field
+// is cut, so that no cut can leave part of it behind: the title, explanation and risk get a
+// placeholder, and a regex that holds the key is dropped, since it is no usable regex. No error
+// quotes more than maxQuotedRunes characters of the reply.
+func parseReply(text, key string) (Response, error) {
 	text = unwrapFence(strings.TrimSpace(text))
 
 	dec := json.NewDecoder(strings.NewReader(text))
 	dec.DisallowUnknownFields()
 	var r reply
 	if err := dec.Decode(&r); err != nil {
+		if strings.HasPrefix(err.Error(), "json: unknown field ") {
+			return Response{}, errUnknownFields
+		}
 		return Response{}, fmt.Errorf("model reply is not the expected JSON object: %w", err)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return Response{}, errors.New("model reply has content after the JSON object")
+	}
+	if key != "" {
+		r.Title = strings.ReplaceAll(r.Title, key, redacted)
+		r.Explanation = strings.ReplaceAll(r.Explanation, key, redacted)
+		r.Risk = strings.ReplaceAll(r.Risk, key, redacted)
+		if strings.Contains(r.Regex, key) {
+			r.Regex = ""
+		}
 	}
 
 	risk, err := normalizeRisk(r.Risk)
@@ -379,7 +382,7 @@ func normalizeRisk(risk string) (string, error) {
 	case "medium":
 		return RiskMedium, nil
 	default:
-		return "", fmt.Errorf("model reply has risk %q: want %q or %q", risk, RiskLow, RiskMedium)
+		return "", fmt.Errorf("model reply has risk %q: want %q or %q", truncateRunes(risk, maxQuotedRunes), RiskLow, RiskMedium)
 	}
 }
 
