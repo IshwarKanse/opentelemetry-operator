@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
@@ -155,4 +156,23 @@ func TestCollectorsInNamespace_TelemetryAdvisor(t *testing.T) {
 		{NamespacedName: client.ObjectKey{Name: "gw", Namespace: "ns-a"}},
 		{NamespacedName: client.ObjectKey{Name: "agent", Namespace: "ns-a"}},
 	}, requests)
+}
+
+func TestTelemetryAdvisorWatchPredicate(t *testing.T) {
+	advisor := func(generation int64, collectors int) *v1alpha1.TelemetryAdvisor {
+		a := &v1alpha1.TelemetryAdvisor{ObjectMeta: metav1.ObjectMeta{
+			Name: "advisor", Namespace: "ns-a", Generation: generation,
+		}}
+		for range collectors {
+			a.Status.Collectors = append(a.Status.Collectors, v1alpha1.AdvisorCollectorStatus{Name: "gw"})
+		}
+		return a
+	}
+
+	assert.True(t, telemetryAdvisorWatchPredicate.Create(event.CreateEvent{Object: advisor(1, 0)}))
+	assert.True(t, telemetryAdvisorWatchPredicate.Delete(event.DeleteEvent{Object: advisor(1, 0)}))
+	assert.True(t, telemetryAdvisorWatchPredicate.Update(event.UpdateEvent{ObjectOld: advisor(1, 0), ObjectNew: advisor(2, 0)}),
+		"a spec change requeues the collectors")
+	assert.False(t, telemetryAdvisorWatchPredicate.Update(event.UpdateEvent{ObjectOld: advisor(1, 0), ObjectNew: advisor(1, 1)}),
+		"a status write does not requeue the collectors")
 }

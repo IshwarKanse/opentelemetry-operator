@@ -49,12 +49,18 @@ func tapPipelineName(signal Signal) string {
 
 // ApplyTap adds a sampled copy of each logs and traces pipeline, sent to endpoint.
 //
-// For each signal that cfg has at least one pipeline of ("logs", "logs/...", "traces",
-// "traces/...", except "<signal>/telemetryadvisor"), it appends the connector
+// For each signal that cfg has at least one tapped pipeline of, it appends the connector
 // "forward/telemetryadvisor-<signal>" to the exporters of every such pipeline and adds the
 // pipeline "<signal>/telemetryadvisor", which samples percent of what the connector receives and
 // exports it to endpoint over OTLP, with the header x-telemetry-collector set to collectorName.
 // Log records are sampled on a random attribute that the tap sets, since many have no trace ID.
+//
+// The tapped pipelines are those of the signal ("logs", "logs/...", "traces", "traces/...",
+// except "<signal>/telemetryadvisor") that have at least one exporter that is not a connector.
+// A pipeline that only exports to connectors is an intermediate stage of a chain: what it
+// passes on is tapped where it is exported, after the processors of the later stages, so it is
+// neither sampled before those processors nor counted twice. A pipeline that only exports to
+// connectors and feeds no other pipeline is not tapped either.
 //
 // signals limits the tap to the given signals; with none, logs and traces are tapped. A config
 // with nothing to tap is left unchanged. The pipeline and component names ending in
@@ -69,7 +75,7 @@ func ApplyTap(cfg *v1beta1.Config, collectorName string, percent int32, endpoint
 		if !slices.Contains(signals, signal) {
 			continue
 		}
-		pipelines := signalPipelines(cfg, signal)
+		pipelines := tapPipelines(cfg, signal)
 		if len(pipelines) == 0 {
 			continue
 		}
@@ -115,6 +121,26 @@ func ApplyTap(cfg *v1beta1.Config, collectorName string, percent int32, endpoint
 		"tls":      map[string]any{"insecure": true},
 		"headers":  map[string]any{AdvisorCollectorHeader: collectorName},
 	}
+}
+
+// tapPipelines returns, sorted, the pipelines of signal that the tap copies: those that the
+// policy overlay uses (signalPipelines) and that have at least one exporter that is not one of
+// cfg's connectors.
+func tapPipelines(cfg *v1beta1.Config, signal Signal) []string {
+	isConnector := func(id string) bool {
+		if cfg.Connectors == nil {
+			return false
+		}
+		_, ok := cfg.Connectors.Object[id]
+		return ok
+	}
+	var names []string
+	for _, name := range signalPipelines(cfg, signal) {
+		if slices.ContainsFunc(cfg.Service.Pipelines[name].Exporters, func(id string) bool { return !isConnector(id) }) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // samplerConfig returns the configuration of the probabilistic sampler of signal. The

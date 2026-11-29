@@ -29,10 +29,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -395,16 +397,24 @@ func (r *OpenTelemetryCollectorReconciler) SetupWithManager(mgr ctrl.Manager) er
 	}
 
 	// A collector's configuration includes the tap of the telemetry advisor that selects it. For
-	// the same reason as policies, any advisor event requeues every collector in its namespace.
+	// the same reason as policies, an advisor that is created, deleted or whose spec changes
+	// requeues every collector in its namespace. Its status writes do not.
 	if featuregate.EnableTelemetryAdvisor.IsEnabled() {
 		ctrlBuilder.Watches(
 			&v1alpha1.TelemetryAdvisor{},
 			handler.EnqueueRequestsFromMapFunc(r.collectorsInNamespace),
+			builder.WithPredicates(telemetryAdvisorWatchPredicate),
 		)
 	}
 
 	return ctrlBuilder.Complete(r)
 }
+
+// telemetryAdvisorWatchPredicate filters the TelemetryAdvisor events that requeue collectors. The
+// tap depends only on an advisor's name, namespace and spec, so an update that leaves the
+// generation unchanged, such as a status write by the advisor controller or the advisor
+// workload, is ignored. Create and delete events pass.
+var telemetryAdvisorWatchPredicate = predicate.GenerationChangedPredicate{}
 
 // collectorsInNamespace returns a request for every OpenTelemetryCollector in the namespace of obj.
 func (r *OpenTelemetryCollectorReconciler) collectorsInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {

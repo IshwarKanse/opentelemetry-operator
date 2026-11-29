@@ -191,6 +191,63 @@ func TestApplyTap_Idempotent(t *testing.T) {
 	assert.Equal(t, once, copied)
 }
 
+func TestApplyTap_SkipsPipelinesThatOnlyFeedConnectors(t *testing.T) {
+	// chained returns logs/in -> [routing/x] -> logs/out -> [debug].
+	chained := func() *v1beta1.Config {
+		cfg := tapTestConfig()
+		cfg.Connectors = &v1beta1.AnyConfig{Object: map[string]any{"routing/x": map[string]any{}}}
+		cfg.Service.Pipelines["logs/in"] = &v1beta1.Pipeline{
+			Receivers: []string{"otlp"}, Processors: []string{"batch"}, Exporters: []string{"routing/x"},
+		}
+		cfg.Service.Pipelines["logs/out"] = &v1beta1.Pipeline{
+			Receivers: []string{"routing/x"}, Processors: []string{"batch"}, Exporters: []string{"debug"},
+		}
+		return cfg
+	}
+
+	t.Run("only the stage that exports is tapped", func(t *testing.T) {
+		cfg := chained()
+
+		telemetrypolicy.ApplyTap(cfg, "gw", 1, tapEndpoint)
+
+		assert.Equal(t, []string{"routing/x"}, cfg.Service.Pipelines["logs/in"].Exporters)
+		assert.Equal(t, []string{"debug", "forward/telemetryadvisor-logs"}, cfg.Service.Pipelines["logs/out"].Exporters)
+		assert.Contains(t, cfg.Service.Pipelines, "logs/telemetryadvisor")
+		assert.Contains(t, cfg.Connectors.Object, "routing/x", "user connectors are kept")
+	})
+
+	t.Run("a stage that exports and feeds a connector is tapped", func(t *testing.T) {
+		cfg := chained()
+		cfg.Service.Pipelines["logs/in"].Exporters = []string{"routing/x", "debug"}
+
+		telemetrypolicy.ApplyTap(cfg, "gw", 1, tapEndpoint)
+
+		assert.Equal(t, []string{"routing/x", "debug", "forward/telemetryadvisor-logs"}, cfg.Service.Pipelines["logs/in"].Exporters)
+		assert.Equal(t, []string{"debug", "forward/telemetryadvisor-logs"}, cfg.Service.Pipelines["logs/out"].Exporters)
+	})
+
+	t.Run("a pipeline that only feeds a connector is not tapped", func(t *testing.T) {
+		cfg := chained()
+		delete(cfg.Service.Pipelines, "logs/out")
+		want := cfg.DeepCopy()
+
+		telemetrypolicy.ApplyTap(cfg, "gw", 1, tapEndpoint)
+
+		assert.Equal(t, want, cfg)
+	})
+
+	t.Run("the policy overlay still uses every stage", func(t *testing.T) {
+		cfg := chained()
+
+		outcomes := telemetrypolicy.Apply(cfg, []v1alpha1.TelemetryPolicy{dropLogsPolicy("drop-debug", "^DEBUG")})
+
+		require.Len(t, outcomes, 1)
+		id := "filter/policy-" + telemetrypolicy.ProcessorSuffix("drop-debug")
+		assert.Equal(t, []string{id, "batch"}, cfg.Service.Pipelines["logs/in"].Processors)
+		assert.Equal(t, []string{id, "batch"}, cfg.Service.Pipelines["logs/out"].Processors)
+	})
+}
+
 func TestApplyTap_Deterministic(t *testing.T) {
 	first := tapTestConfig("logs/c", "logs", "logs/a", "logs/b", "traces/x", "traces")
 	telemetrypolicy.ApplyTap(first, "gw", 5, tapEndpoint)
