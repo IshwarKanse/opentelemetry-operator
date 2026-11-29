@@ -20,9 +20,11 @@ import (
 // runTraces replays the spans of traces through the processor component with config, in OTLP JSON
 // documents of at most maxBytes that each hold whole traces, and returns res with the counts of
 // all of them and the verdict. A dropped span is protected when it belongs to a trace that holds a
-// span with an error status and r.TracesWithErrors is set. A kept span is orphaned when it has a
-// parent span ID and its parent was replayed but dropped. Each document holds whole traces, so a
-// parent is always replayed with its children.
+// span with an error status and r.TracesWithErrors is set, or when its resource's
+// k8s.namespace.name is one of r.Namespaces. A trace is dropped in part when the processor drops
+// some of its spans and keeps others, or drops a span whose parent span ID is set but not in the
+// sample. A kept span is orphaned when it has a parent span ID and its parent was replayed but
+// dropped. Each document holds whole traces, so a parent is always replayed with its children.
 func runTraces(ctx context.Context, res Result, component string, config map[string]any, traces ptrace.Traces, r protect.Rules, maxBytes int) Result {
 	var protectedIn, protectedOut int64
 	var message string
@@ -37,16 +39,17 @@ func runTraces(ctx context.Context, res Result, component string, config map[str
 			message = stageErrorMessage(out.Errors)
 			return false
 		}
-		kept, protected, orphans, countErr := countTraceOutput(out.Output, c)
+		counts, countErr := countTraceOutput(out.Output, c)
 		if countErr != nil {
 			message = fmt.Sprintf("read the processor output: %v", countErr)
 			return false
 		}
 		res.RecordsIn += int64(out.RecordsIn)
-		res.Kept += kept
-		res.OrphanedSpans += orphans
+		res.Kept += counts.kept
+		res.OrphanedSpans += counts.orphans
+		res.PartialTraces += counts.partial
 		protectedIn += int64(c.protected)
-		protectedOut += protected
+		protectedOut += counts.protected
 		return true
 	})
 	res.Skipped = skipped
@@ -63,12 +66,15 @@ func runTraces(ctx context.Context, res Result, component string, config map[str
 	return judge(res)
 }
 
-// judge returns res accepted, or rejected with the reason of the first check it fails, in the
-// order that Run checks a log replay: protected records, orphaned spans, then nothing dropped.
+// judge returns res accepted, or rejected with the reason of the first check it fails: protected
+// records, traces dropped in part, orphaned spans, then nothing dropped. Run checks a log replay
+// in the same order, where no trace can be dropped in part.
 func judge(res Result) Result {
 	switch {
 	case res.ProtectedDropped > 0:
 		res.Reason = ReasonProtectedDropped
+	case res.PartialTraces > 0:
+		res.Reason = ReasonPartialTrace
 	case res.OrphanedSpans > 0:
 		res.Reason = ReasonOrphanedSpans
 	case res.Dropped <= 0:
@@ -79,23 +85,42 @@ func judge(res Result) Result {
 	return res
 }
 
-// countTraceOutput returns the number of spans in an ottlrun output document for chunk c, how many
-// of them c protects, and how many of them are orphaned: their parent span was in c but is not in
-// the output. An empty output holds no span.
-func countTraceOutput(output string, c traceChunk) (spans, protected, orphans int64, err error) {
-	if output == "" {
-		return 0, 0, 0, nil
+// traceCounts are what an ottlrun output document shows of a chunk.
+type traceCounts struct {
+	// kept is the number of spans in the output.
+	kept int64
+	// protected is the number of kept spans that the chunk protects.
+	protected int64
+	// orphans is the number of kept spans whose parent span was in the chunk but is not in the
+	// output.
+	orphans int64
+	// partial is the number of traces of the chunk that the processor dropped in part: some of
+	// their spans dropped and others kept, or a span dropped whose parent span ID is set but not
+	// in the chunk.
+	partial int64
+}
+
+// countTraceOutput returns the counts of an ottlrun output document for chunk c. An empty output
+// holds no span.
+func countTraceOutput(output string, c traceChunk) (traceCounts, error) {
+	traces := ptrace.NewTraces()
+	if output != "" {
+		var err error
+		if traces, err = (&ptrace.JSONUnmarshaler{}).UnmarshalTraces([]byte(output)); err != nil {
+			return traceCounts{}, errors.New("the output is not an OTLP JSON traces document")
+		}
 	}
-	traces, err := (&ptrace.JSONUnmarshaler{}).UnmarshalTraces([]byte(output))
-	if err != nil {
-		return 0, 0, 0, errors.New("the output is not an OTLP JSON traces document")
-	}
+	var counts traceCounts
 	kept := make(map[spanKey]struct{}, traces.SpanCount())
+	keptOfTrace := make([]int, len(c.traceSpans))
 	forEachOutputSpan(traces, func(span ptrace.Span) {
 		key := spanKey{trace: span.TraceID(), span: span.SpanID()}
 		kept[key] = struct{}{}
-		if c.input[key] {
-			protected++
+		if in, ok := c.input[key]; ok {
+			keptOfTrace[in.trace]++
+			if in.protected {
+				counts.protected++
+			}
 		}
 	})
 	forEachOutputSpan(traces, func(span ptrace.Span) {
@@ -107,10 +132,29 @@ func countTraceOutput(output string, c traceChunk) (spans, protected, orphans in
 			return
 		}
 		if _, ok := c.input[parent]; ok {
-			orphans++
+			counts.orphans++
 		}
 	})
-	return int64(traces.SpanCount()), protected, orphans, nil
+
+	partial := make([]bool, len(c.traceSpans))
+	for i, spans := range c.traceSpans {
+		partial[i] = keptOfTrace[i] > 0 && keptOfTrace[i] < spans
+	}
+	for key, in := range c.input {
+		if _, ok := kept[key]; ok || in.parent.IsEmpty() {
+			continue
+		}
+		if _, ok := c.input[spanKey{trace: key.trace, span: in.parent}]; !ok {
+			partial[in.trace] = true
+		}
+	}
+	for _, p := range partial {
+		if p {
+			counts.partial++
+		}
+	}
+	counts.kept = int64(traces.SpanCount())
+	return counts, nil
 }
 
 func forEachOutputSpan(traces ptrace.Traces, f func(ptrace.Span)) {
@@ -134,11 +178,23 @@ type traceChunk struct {
 	doc []byte
 	// spans is the number of spans in doc.
 	spans int
-	// input holds the spans of doc, each true when it belongs to a protected trace: one that holds
-	// a span with an error status, when the rules protect such traces.
-	input map[spanKey]bool
-	// protected is the number of spans of doc that belong to a protected trace.
+	// input holds the spans of doc.
+	input map[spanKey]inputSpan
+	// traceSpans is the number of spans of each trace of doc, by its index in the chunk.
+	traceSpans []int
+	// protected is the number of protected spans of doc.
 	protected int
+}
+
+// inputSpan is what a chunk knows of one of its spans.
+type inputSpan struct {
+	// trace is the index of the span's trace in the chunk.
+	trace int
+	// parent is the span's parent span ID, empty for a root span.
+	parent pcommon.SpanID
+	// protected is true when the span belongs to a trace that holds a span with an error status
+	// and the rules protect such traces, or when its resource is in a protected namespace.
+	protected bool
 }
 
 // spanRef locates a span in a ptrace.Traces.
@@ -163,7 +219,7 @@ type sampleTrace struct {
 	// spanBytes estimates what the spans add to a document, without their resources and scopes.
 	spanBytes int
 	// protected is true when the trace holds a span with an error status and the rules protect
-	// such traces.
+	// such traces: all its spans are protected.
 	protected bool
 }
 
@@ -188,7 +244,7 @@ func forEachTraceChunkCounted(traces ptrace.Traces, r protect.Rules, maxBytes in
 	if traces == (ptrace.Traces{}) {
 		return 0, 0, nil
 	}
-	c := &traceChunker{traces: traces, rules: r, maxBytes: maxBytes, fn: fn, groupSizes: map[groupRef]int{}}
+	c := &traceChunker{traces: traces, rules: r, maxBytes: maxBytes, fn: fn, groupSizes: map[groupRef]int{}, protectedResources: map[int]bool{}}
 	err = c.run()
 	return c.skipped, c.skippedProtected, err
 }
@@ -203,6 +259,8 @@ type traceChunker struct {
 	groupSizes map[groupRef]int
 	// skippedProtected is the number of spans of skipped traces that the rules protect.
 	skippedProtected int64
+	// protectedResources holds the indexes of the resources in a protected namespace.
+	protectedResources map[int]bool
 }
 
 // run groups the spans into traces, packs the traces into documents and flushes each. It stops
@@ -260,6 +318,9 @@ func (c *traceChunker) index(baseSize int) ([]*sampleTrace, error) {
 	byID := map[pcommon.TraceID]*sampleTrace{}
 	for i := range c.traces.ResourceSpans().Len() {
 		rs := c.traces.ResourceSpans().At(i)
+		if namespace, ok := rs.Resource().Attributes().Get(protect.NamespaceAttribute); ok && slices.Contains(c.rules.Namespaces, namespace.AsString()) {
+			c.protectedResources[i] = true
+		}
 		for j := range rs.ScopeSpans().Len() {
 			ss := rs.ScopeSpans().At(j)
 			if ss.Spans().Len() == 0 {
@@ -340,8 +401,10 @@ func (c *traceChunker) flush(batch []*sampleTrace) (bool, error) {
 	if len(doc) > c.maxBytes {
 		if len(batch) == 1 {
 			c.skipped += int64(len(batch[0].refs))
-			if batch[0].protected {
-				c.skippedProtected += int64(len(batch[0].refs))
+			for _, ref := range batch[0].refs {
+				if c.isProtected(batch[0], ref) {
+					c.skippedProtected++
+				}
 			}
 			return true, nil
 		}
@@ -356,23 +419,29 @@ func (c *traceChunker) flush(batch []*sampleTrace) (bool, error) {
 	return c.fn(chunk), nil
 }
 
+// isProtected reports whether the span at ref, of trace tr, is protected: tr holds a span with an
+// error status and the rules protect such traces, or its resource is in a protected namespace.
+func (c *traceChunker) isProtected(tr *sampleTrace, ref spanRef) bool {
+	return tr.protected || c.protectedResources[ref.resource]
+}
+
 // build copies the spans of batch into new traces, each resource and scope once, and returns them
 // with the chunk's spans and counts.
 func (c *traceChunker) build(batch []*sampleTrace) (ptrace.Traces, traceChunk) {
 	var refs []spanRef
-	protectedRefs := map[spanRef]bool{}
-	for _, tr := range batch {
+	traceOf := map[spanRef]int{}
+	chunk := traceChunk{traceSpans: make([]int, len(batch))}
+	for i, tr := range batch {
 		refs = append(refs, tr.refs...)
-		if tr.protected {
-			for _, ref := range tr.refs {
-				protectedRefs[ref] = true
-			}
+		for _, ref := range tr.refs {
+			traceOf[ref] = i
 		}
+		chunk.traceSpans[i] = len(tr.refs)
 	}
 	slices.SortFunc(refs, compareSpanRefs)
 
 	out := ptrace.NewTraces()
-	chunk := traceChunk{spans: len(refs), input: make(map[spanKey]bool, len(refs))}
+	chunk.spans, chunk.input = len(refs), make(map[spanKey]inputSpan, len(refs))
 	var outRS ptrace.ResourceSpans
 	var outSS ptrace.ScopeSpans
 	lastResource, lastScope := -1, -1
@@ -393,8 +462,9 @@ func (c *traceChunker) build(batch []*sampleTrace) (ptrace.Traces, traceChunk) {
 		}
 		span := ss.Spans().At(ref.span)
 		span.CopyTo(outSS.Spans().AppendEmpty())
-		protected := protectedRefs[ref]
-		chunk.input[spanKey{trace: span.TraceID(), span: span.SpanID()}] = protected
+		trace := traceOf[ref]
+		protected := c.isProtected(batch[trace], ref)
+		chunk.input[spanKey{trace: span.TraceID(), span: span.SpanID()}] = inputSpan{trace: trace, parent: span.ParentSpanID(), protected: protected}
 		if protected {
 			chunk.protected++
 		}

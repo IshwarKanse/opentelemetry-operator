@@ -181,19 +181,23 @@ func TestRun_Traces_CountsOrphans(t *testing.T) {
 	assert.Equal(t, int64(100), res.Kept)
 	assert.Equal(t, int64(100), res.OrphanedSpans)
 	assert.Equal(t, int64(0), res.ProtectedDropped)
+	// Each trace is also partly dropped, which the replay checks before orphans.
+	assert.Equal(t, int64(50), res.PartialTraces)
 	assert.False(t, res.Accepted)
-	assert.Equal(t, ReasonOrphanedSpans, res.Reason)
+	assert.Equal(t, ReasonPartialTrace, res.Reason)
 	assert.Equal(t, ottlrun.EngineVersion, res.EngineVersion)
 }
 
-func TestRun_Traces_DroppingALeafOrphansNothing(t *testing.T) {
+func TestRun_Traces_DroppingALeafIsAPartialTrace(t *testing.T) {
 	traces := buildSpans(orderTraces(50, 1)...)
 
 	res := Run(context.Background(), tracePolicy(spanName("SELECT orders")), intake.Sample{Traces: traces}, defaultRules(t))
 
 	assert.Equal(t, int64(50), res.Dropped)
-	assert.Equal(t, int64(0), res.OrphanedSpans)
-	assert.True(t, res.Accepted)
+	assert.Equal(t, int64(0), res.OrphanedSpans, "a leaf has no child to orphan")
+	assert.Equal(t, int64(50), res.PartialTraces)
+	assert.False(t, res.Accepted)
+	assert.Equal(t, ReasonPartialTrace, res.Reason)
 }
 
 // TestRun_Traces_DropsWholeProbeTraces replays the policy of a trace finding as the analysis and
@@ -296,10 +300,11 @@ func TestRun_Traces_ChunksKeepTracesWhole(t *testing.T) {
 	assert.Equal(t, int64(3*traces), res.RecordsIn)
 	assert.Equal(t, int64(traces), res.Dropped)
 	assert.Equal(t, int64(2*traces), res.Kept)
-	// Every child is orphaned: each chunk holds its parent's whole trace.
+	// Every child is orphaned and every trace partly dropped: each chunk holds whole traces.
 	assert.Equal(t, int64(2*traces), res.OrphanedSpans)
+	assert.Equal(t, int64(traces), res.PartialTraces)
 	assert.Equal(t, int64(0), res.Skipped)
-	assert.Equal(t, ReasonOrphanedSpans, res.Reason)
+	assert.Equal(t, ReasonPartialTrace, res.Reason)
 }
 
 func TestTraceChunks_HoldWholeTracesWithinTheLimit(t *testing.T) {
@@ -375,6 +380,7 @@ func TestRunTraces_SameCountsAsOneChunk(t *testing.T) {
 	assert.Equal(t, int64(300), whole.Dropped)
 	assert.Equal(t, int64(600), whole.OrphanedSpans)
 	assert.Equal(t, int64(1), whole.ProtectedDropped)
+	assert.Equal(t, int64(300), whole.PartialTraces)
 }
 
 func TestRun_Traces_SkipsATraceLargerThanTheLimit(t *testing.T) {
@@ -500,4 +506,111 @@ func TestRun_Traces_KeepsProtectedNamespaces(t *testing.T) {
 	assert.Equal(t, int64(100), res.Dropped)
 	assert.Equal(t, int64(50), res.Kept, "the protected namespace's probes are kept")
 	assert.True(t, res.Accepted)
+}
+
+// TestRun_Traces_ProbeLeafInsideALargerTraceIsAPartialTrace: a /healthz span inside a larger
+// trace matches a probe finding's policy, which would drop part of that trace.
+func TestRun_Traces_ProbeLeafInsideALargerTraceIsAPartialTrace(t *testing.T) {
+	larger := orderTrace(999, "")
+	larger = append(larger, tspan{
+		trace: 999, id: 9999, parent: larger[0].id, service: "checkout", name: "GET /healthz",
+		attrs: map[string]string{"http.route": "/healthz"},
+	})
+	traces := buildSpans(append(probeTraces(300, 1), larger...)...)
+	rules := defaultRules(t)
+	findings := analyze.Traces(traces, rules)
+	require.Len(t, findings, 1)
+	require.Equal(t, 300, findings[0].Records, "the analysis leaves the larger trace out")
+	policy := candidate.Policy(findings[0], "gw", "observability", rules)
+
+	res := Run(context.Background(), policy, intake.Sample{Traces: traces}, rules)
+
+	assert.Empty(t, res.Message)
+	assert.Equal(t, int64(301), res.Dropped)
+	assert.Equal(t, int64(1), res.PartialTraces)
+	assert.Equal(t, int64(0), res.OrphanedSpans)
+	assert.False(t, res.Accepted)
+	assert.Equal(t, ReasonPartialTrace, res.Reason)
+}
+
+// TestRun_Traces_DroppedSpanWithAnUnsampledParentIsAPartialTrace: dropping a span whose parent
+// was never sampled drops part of a trace that the sample does not hold whole.
+func TestRun_Traces_DroppedSpanWithAnUnsampledParentIsAPartialTrace(t *testing.T) {
+	lone := probeTraces(1, 999)
+	lone[0].parent = 69
+	traces := buildSpans(append(probeTraces(300, 1), lone...)...)
+	rules := defaultRules(t)
+	findings := analyze.Traces(traces, rules)
+	require.Len(t, findings, 1)
+	require.Equal(t, 300, findings[0].Records, "the analysis leaves the partly sampled trace out")
+	policy := candidate.Policy(findings[0], "gw", "observability", rules)
+
+	res := Run(context.Background(), policy, intake.Sample{Traces: traces}, rules)
+
+	assert.Empty(t, res.Message)
+	assert.Equal(t, int64(301), res.Dropped)
+	assert.Equal(t, int64(1), res.PartialTraces)
+	assert.False(t, res.Accepted)
+	assert.Equal(t, ReasonPartialTrace, res.Reason)
+}
+
+// TestRun_Traces_PartialTraceComesAfterProtected: a partial drop of an error trace is rejected as
+// protected first.
+func TestRun_Traces_PartialTraceComesAfterProtected(t *testing.T) {
+	spans := orderTraces(10, 1)
+	spans[2].err = true
+
+	res := Run(context.Background(), tracePolicy(spanName("SELECT orders")), intake.Sample{Traces: buildSpans(spans...)}, defaultRules(t))
+
+	assert.Equal(t, int64(10), res.PartialTraces)
+	assert.Equal(t, int64(1), res.ProtectedDropped)
+	assert.Equal(t, ReasonProtectedDropped, res.Reason)
+}
+
+// TestRun_Traces_ProtectedNamespaceWithoutNegations: a hand-built policy without the namespace
+// negations drops the spans of a protected namespace.
+func TestRun_Traces_ProtectedNamespaceWithoutNegations(t *testing.T) {
+	shop := probeTraces(100, 1)
+	payments := probeTraces(50, 1001)
+	for i := range shop {
+		shop[i].namespace = "shop"
+	}
+	for i := range payments {
+		payments[i].namespace = "payments"
+	}
+	traces := buildSpans(append(shop, payments...)...)
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{Namespaces: []string{"payments"}})
+	require.NoError(t, err)
+	policy := tracePolicy(
+		v1alpha1.Matcher{ResourceAttribute: "service.name", Exact: new("checkout")},
+		v1alpha1.Matcher{SpanAttribute: "http.route", Exact: new("/healthz")},
+	)
+
+	res := Run(context.Background(), policy, intake.Sample{Traces: traces}, rules)
+
+	assert.Empty(t, res.Message)
+	assert.Equal(t, int64(150), res.Dropped)
+	assert.Equal(t, int64(50), res.ProtectedDropped)
+	assert.Equal(t, int64(0), res.PartialTraces)
+	assert.False(t, res.Accepted)
+	assert.Equal(t, ReasonProtectedDropped, res.Reason)
+}
+
+// TestRun_Traces_SkippedSpansOfAProtectedNamespace counts the spans of a skipped trace in a
+// protected namespace as protected.
+func TestRun_Traces_SkippedSpansOfAProtectedNamespace(t *testing.T) {
+	huge := orderTrace(999, "")
+	huge[1].attrs["filler"] = strings.Repeat("z", ottlrun.MaxInputBytes)
+	for i := range huge {
+		huge[i].namespace = "payments"
+	}
+	traces := buildSpans(append(probeTraces(5, 1), huge...)...)
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{Namespaces: []string{"payments"}})
+	require.NoError(t, err)
+
+	res := Run(context.Background(), tracePolicy(spanName("GET /healthz")), intake.Sample{Traces: traces}, rules)
+
+	assert.Empty(t, res.Message)
+	assert.Equal(t, int64(3), res.Skipped)
+	assert.Equal(t, int64(3), res.SkippedProtected)
 }
