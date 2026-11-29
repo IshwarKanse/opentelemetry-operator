@@ -18,10 +18,12 @@ type openaiClient struct {
 	transport
 }
 
+// openaiRequest sends no temperature: models behind an OpenAI-compatible gateway may
+// reject any value other than their default.
 type openaiRequest struct {
-	Model       string          `json:"model"`
-	Temperature float64         `json:"temperature"`
-	Messages    []openaiMessage `json:"messages"`
+	Model     string          `json:"model"`
+	MaxTokens int             `json:"max_tokens"`
+	Messages  []openaiMessage `json:"messages"`
 }
 
 type openaiMessage struct {
@@ -31,7 +33,8 @@ type openaiMessage struct {
 
 type openaiResponse struct {
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content *string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
@@ -55,8 +58,8 @@ func (c *openaiClient) Describe(ctx context.Context, r Request) (Response, error
 	header.Set("Authorization", "Bearer "+*c.key)
 
 	body, err := c.post(ctx, header, openaiRequest{
-		Model:       c.model,
-		Temperature: 0,
+		Model:     c.model,
+		MaxTokens: maxReplyTokens,
 		Messages: []openaiMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: user},
@@ -70,8 +73,16 @@ func (c *openaiClient) Describe(ctx context.Context, r Request) (Response, error
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Response{}, fmt.Errorf("decode model response: %w", err)
 	}
-	if len(resp.Choices) == 0 || resp.Choices[0].Message.Content == nil {
+	if len(resp.Choices) == 0 {
+		return Response{}, errors.New("model response has no choices")
+	}
+	choice := resp.Choices[0]
+	// A reply cut at max_tokens is incomplete, and a filtered one has no usable answer.
+	if choice.FinishReason == "length" || choice.FinishReason == "content_filter" {
+		return Response{}, fmt.Errorf("model stopped with finish_reason %q", choice.FinishReason)
+	}
+	if choice.Message.Content == nil {
 		return Response{}, errors.New("model response has no text")
 	}
-	return parseReply(*resp.Choices[0].Message.Content)
+	return parseReply(*choice.Message.Content)
 }

@@ -14,8 +14,11 @@ import (
 )
 
 const (
-	anthropicVersion   = "2023-06-01"
-	anthropicMaxTokens = 512
+	anthropicVersion = "2023-06-01"
+	// anthropicEffort keeps thinking short: naming a finding is a classification-style
+	// call. The request sends no thinking field and no temperature, which the default
+	// model rejects at any value other than its default.
+	anthropicEffort = "low"
 )
 
 // anthropicClient speaks the Anthropic Messages API.
@@ -24,11 +27,15 @@ type anthropicClient struct {
 }
 
 type anthropicRequest struct {
-	Model       string             `json:"model"`
-	MaxTokens   int                `json:"max_tokens"`
-	Temperature float64            `json:"temperature"`
-	System      string             `json:"system"`
-	Messages    []anthropicMessage `json:"messages"`
+	Model        string                `json:"model"`
+	MaxTokens    int                   `json:"max_tokens"`
+	System       string                `json:"system"`
+	Messages     []anthropicMessage    `json:"messages"`
+	OutputConfig anthropicOutputConfig `json:"output_config"`
+}
+
+type anthropicOutputConfig struct {
+	Effort string `json:"effort"`
 }
 
 type anthropicMessage struct {
@@ -37,7 +44,8 @@ type anthropicMessage struct {
 }
 
 type anthropicResponse struct {
-	Content []struct {
+	StopReason string `json:"stop_reason"`
+	Content    []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
@@ -67,11 +75,11 @@ func (c *anthropicClient) Describe(ctx context.Context, r Request) (Response, er
 	header.Set("anthropic-version", anthropicVersion)
 
 	body, err := c.post(ctx, header, anthropicRequest{
-		Model:       c.model,
-		MaxTokens:   anthropicMaxTokens,
-		Temperature: 0,
-		System:      systemPrompt,
-		Messages:    []anthropicMessage{{Role: "user", Content: user}},
+		Model:        c.model,
+		MaxTokens:    maxReplyTokens,
+		System:       systemPrompt,
+		Messages:     []anthropicMessage{{Role: "user", Content: user}},
+		OutputConfig: anthropicOutputConfig{Effort: anthropicEffort},
 	})
 	if err != nil {
 		return Response{}, err
@@ -80,6 +88,10 @@ func (c *anthropicClient) Describe(ctx context.Context, r Request) (Response, er
 	var resp anthropicResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return Response{}, fmt.Errorf("decode model response: %w", err)
+	}
+	// A refusal has no usable answer, and a reply cut at max_tokens is incomplete.
+	if resp.StopReason == "refusal" || resp.StopReason == "max_tokens" {
+		return Response{}, fmt.Errorf("model stopped with stop_reason %q", resp.StopReason)
 	}
 	var text strings.Builder
 	for _, block := range resp.Content {

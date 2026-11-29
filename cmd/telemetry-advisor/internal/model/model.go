@@ -41,13 +41,18 @@ const (
 	maxTitleRunes       = 60
 	maxExplanationRunes = 300
 
+	// maxReplyTokens is the max_tokens of a request to either protocol.
+	maxReplyTokens = 2048
+
 	requestTimeout = 60 * time.Second
 	// maxReplyBytes bounds how much of a successful response is read.
 	maxReplyBytes = 1 << 20
-	// maxErrorReadBytes bounds how much of a failed response is read before it is cut
-	// to maxErrorBodyBytes for the error message.
-	maxErrorReadBytes = 4 << 10
-	maxErrorBodyBytes = 200
+	// maxErrorReadBytes bounds how much of a failed response is read to look for the
+	// provider's error envelope.
+	maxErrorReadBytes = 16 << 10
+	// maxErrorFieldRunes bounds the error type and the error message taken from the
+	// provider's error envelope.
+	maxErrorFieldRunes = 200
 
 	redacted = "[redacted]"
 )
@@ -94,13 +99,9 @@ func New(spec *v1alpha1.AdvisorModel, apiKey string) (Client, error) {
 	if name == "" {
 		name = DefaultModelName
 	}
-	// The endpoint stays out of every error: it may be an internal address.
-	if spec.Endpoint == "" {
-		return nil, errors.New("model endpoint is empty")
-	}
-	endpoint, err := url.Parse(spec.Endpoint)
-	if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.Host == "" {
-		return nil, errors.New("model endpoint is not an absolute http or https URL")
+	endpoint, err := parseEndpoint(spec.Endpoint)
+	if err != nil {
+		return nil, err
 	}
 	// A key read from a file often ends with a newline; no valid key has spaces.
 	apiKey = strings.TrimSpace(apiKey)
@@ -129,6 +130,37 @@ func New(spec *v1alpha1.AdvisorModel, apiKey string) (Client, error) {
 	return &anthropicClient{transport: base}, nil
 }
 
+// parseEndpoint checks that endpoint is an absolute https URL, or an http URL on a
+// loopback host, with no user information. The endpoint stays out of every error: it
+// may be an internal address.
+func parseEndpoint(endpoint string) (*url.URL, error) {
+	if endpoint == "" {
+		return nil, errors.New("model endpoint is empty")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("model endpoint is not an absolute URL")
+	}
+	if u.User != nil {
+		return nil, errors.New("model endpoint must not contain user information")
+	}
+	switch u.Scheme {
+	case "https":
+		return u, nil
+	case "http":
+		if isLoopback(u.Hostname()) {
+			return u, nil
+		}
+		return nil, errors.New("model endpoint must use https unless its host is localhost, 127.0.0.1 or ::1")
+	default:
+		return nil, errors.New("model endpoint must use https")
+	}
+}
+
+func isLoopback(host string) bool {
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 type noModel struct{}
 
 func (noModel) Describe(context.Context, Request) (Response, error) {
@@ -147,7 +179,9 @@ type transport struct {
 }
 
 // post sends body as JSON with the given headers and returns the response body of a
-// 2xx answer. Its errors never contain the key, the endpoint or the request headers.
+// 2xx answer. Its errors never contain the key, the endpoint, the request headers or
+// raw response bytes: a failed status carries only the type and message of the
+// provider's error envelope.
 func (t *transport) post(ctx context.Context, header http.Header, body any) ([]byte, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -167,8 +201,12 @@ func (t *transport) post(ctx context.Context, header http.Header, body any) ([]b
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorReadBytes))
-		return nil, fmt.Errorf("model endpoint returned status %d: %s", resp.StatusCode, t.errorBody(snippet))
+		msg := fmt.Sprintf("model endpoint returned status %d", resp.StatusCode)
+		failed, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorReadBytes))
+		if detail := t.errorDetail(failed); detail != "" {
+			msg += ": " + detail
+		}
+		return nil, errors.New(msg)
 	}
 	reply, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes))
 	if err != nil {
@@ -177,19 +215,29 @@ func (t *transport) post(ctx context.Context, header http.Header, body any) ([]b
 	return reply, nil
 }
 
-// errorBody returns at most maxErrorBodyBytes of a failed response body, cut on a rune
-// boundary, with any echo of the key removed.
-func (t *transport) errorBody(b []byte) string {
-	s := strings.ToValidUTF8(string(b), "\uFFFD")
-	s = strings.ReplaceAll(s, *t.key, redacted)
-	if len(s) > maxErrorBodyBytes {
-		cut := maxErrorBodyBytes
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = s[:cut]
+// errorEnvelope is the error body both protocols use: {"error":{"type","message"}}.
+type errorEnvelope struct {
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// errorDetail returns "type: message" from a failed response body that parses as the
+// provider's error envelope, each part on one line, cut to maxErrorFieldRunes and with
+// any echo of the key removed. Any other body gives "".
+func (t *transport) errorDetail(body []byte) string {
+	var env errorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil || env.Error == nil {
+		return ""
 	}
-	return strings.TrimSpace(s)
+	parts := make([]string, 0, 2)
+	for _, field := range []string{env.Error.Type, env.Error.Message} {
+		if f := sanitize(strings.ReplaceAll(field, *t.key, redacted), maxErrorFieldRunes); f != "" {
+			parts = append(parts, f)
+		}
+	}
+	return strings.Join(parts, ": ")
 }
 
 // transportError reports a failed round trip without its cause's text: net/http errors

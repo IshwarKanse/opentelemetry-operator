@@ -42,17 +42,19 @@ type wireMessage struct {
 }
 
 type anthropicWire struct {
-	Model       string        `json:"model"`
-	MaxTokens   int           `json:"max_tokens"`
-	Temperature *float64      `json:"temperature"`
-	System      string        `json:"system"`
-	Messages    []wireMessage `json:"messages"`
+	Model        string        `json:"model"`
+	MaxTokens    int           `json:"max_tokens"`
+	System       string        `json:"system"`
+	Messages     []wireMessage `json:"messages"`
+	OutputConfig struct {
+		Effort string `json:"effort"`
+	} `json:"output_config"`
 }
 
 type openaiWire struct {
-	Model       string        `json:"model"`
-	Temperature *float64      `json:"temperature"`
-	Messages    []wireMessage `json:"messages"`
+	Model     string        `json:"model"`
+	MaxTokens int           `json:"max_tokens"`
+	Messages  []wireMessage `json:"messages"`
 }
 
 type findingWire struct {
@@ -79,12 +81,17 @@ func sampleRequest() Request {
 
 func anthropicEnvelope(t *testing.T, text string) string {
 	t.Helper()
+	return anthropicEnvelopeStop(t, text, "end_turn")
+}
+
+func anthropicEnvelopeStop(t *testing.T, text, stopReason string) string {
+	t.Helper()
 	b, err := json.Marshal(map[string]any{
 		"id":          "msg_test",
 		"type":        "message",
 		"role":        "assistant",
 		"model":       "test-model",
-		"stop_reason": "end_turn",
+		"stop_reason": stopReason,
 		"content":     []map[string]string{{"type": "text", "text": text}},
 		"usage":       map[string]int{"input_tokens": 10, "output_tokens": 10},
 	})
@@ -94,13 +101,18 @@ func anthropicEnvelope(t *testing.T, text string) string {
 
 func openaiEnvelope(t *testing.T, text string) string {
 	t.Helper()
+	return openaiEnvelopeFinish(t, text, "stop")
+}
+
+func openaiEnvelopeFinish(t *testing.T, text, finishReason string) string {
+	t.Helper()
 	b, err := json.Marshal(map[string]any{
 		"id":     "chatcmpl-test",
 		"object": "chat.completion",
 		"model":  "test-model",
 		"choices": []map[string]any{{
 			"index":         0,
-			"finish_reason": "stop",
+			"finish_reason": finishReason,
 			"message":       map[string]string{"role": "assistant", "content": text},
 		}},
 	})
@@ -165,6 +177,20 @@ func decodeStrict(t *testing.T, b []byte, v any) {
 	require.NoError(t, dec.Decode(v), "request body: %s", b)
 }
 
+// assertBodyKeys checks that the request body has exactly the given top-level keys.
+func assertBodyKeys(t *testing.T, body []byte, want ...string) {
+	t.Helper()
+	var m map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &m))
+	got := make([]string, 0, len(m))
+	for k := range m {
+		got = append(got, k)
+	}
+	assert.ElementsMatch(t, want, got)
+	assert.NotContains(t, m, "temperature")
+	assert.NotContains(t, m, "thinking")
+}
+
 // findingFromUserMessage decodes the finding the user message carries, rejecting any
 // field that is not part of the Request.
 func findingFromUserMessage(t *testing.T, content string) findingWire {
@@ -203,9 +229,9 @@ func TestAnthropic_ParsesResponse(t *testing.T) {
 	var body anthropicWire
 	decodeStrict(t, got.body, &body)
 	assert.Equal(t, "test-model", body.Model)
-	assert.Equal(t, 512, body.MaxTokens)
-	require.NotNil(t, body.Temperature, "temperature must be sent")
-	assert.Zero(t, *body.Temperature)
+	assert.Equal(t, 2048, body.MaxTokens)
+	assert.Equal(t, "low", body.OutputConfig.Effort)
+	assertBodyKeys(t, got.body, "model", "max_tokens", "system", "messages", "output_config")
 	assert.Equal(t, systemPrompt, body.System)
 	require.Len(t, body.Messages, 1)
 	assert.Equal(t, "user", body.Messages[0].Role)
@@ -244,8 +270,8 @@ func TestOpenAI_ParsesResponse(t *testing.T) {
 	var body openaiWire
 	decodeStrict(t, got.body, &body)
 	assert.Equal(t, "test-model", body.Model)
-	require.NotNil(t, body.Temperature, "temperature must be sent")
-	assert.Zero(t, *body.Temperature)
+	assert.Equal(t, 2048, body.MaxTokens)
+	assertBodyKeys(t, got.body, "model", "max_tokens", "messages")
 	require.Len(t, body.Messages, 2)
 	assert.Equal(t, wireMessage{Role: "system", Content: systemPrompt}, body.Messages[0])
 	assert.Equal(t, "user", body.Messages[1].Role)
@@ -267,6 +293,59 @@ func TestAnthropic_ConcatenatesTextBlocksOnly(t *testing.T) {
 	resp, err := newClient(t, ProtocolAnthropic, srv.URL).Describe(context.Background(), sampleRequest())
 	require.NoError(t, err)
 	assert.Equal(t, Response{Title: "Probe logs", Explanation: "x", Risk: RiskMedium}, resp)
+}
+
+func TestAnthropic_StopReasons(t *testing.T) {
+	tests := []struct {
+		stopReason string
+		wantErr    bool
+	}{
+		{stopReason: "end_turn"},
+		{stopReason: "stop_sequence"},
+		{stopReason: ""},
+		{stopReason: "refusal", wantErr: true},
+		{stopReason: "max_tokens", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run("stop_reason="+tc.stopReason, func(t *testing.T) {
+			srv := stub(t, http.StatusOK, anthropicEnvelopeStop(t, validReply, tc.stopReason), nil)
+			resp, err := newClient(t, ProtocolAnthropic, srv.URL).Describe(context.Background(), sampleRequest())
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.stopReason)
+				assert.Equal(t, Response{}, resp)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "Readiness probe access logs", resp.Title)
+		})
+	}
+}
+
+func TestOpenAI_FinishReasons(t *testing.T) {
+	tests := []struct {
+		finishReason string
+		wantErr      bool
+	}{
+		{finishReason: "stop"},
+		{finishReason: ""},
+		{finishReason: "length", wantErr: true},
+		{finishReason: "content_filter", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run("finish_reason="+tc.finishReason, func(t *testing.T) {
+			srv := stub(t, http.StatusOK, openaiEnvelopeFinish(t, validReply, tc.finishReason), nil)
+			resp, err := newClient(t, ProtocolOpenAI, srv.URL).Describe(context.Background(), sampleRequest())
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.finishReason)
+				assert.Equal(t, Response{}, resp)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "Readiness probe access logs", resp.Title)
+		})
+	}
 }
 
 func TestDescribe_RejectsNonJSON(t *testing.T) {
@@ -334,6 +413,12 @@ func TestNew_RejectsInvalidSpec(t *testing.T) {
 		{name: "empty endpoint", spec: v1alpha1.AdvisorModel{Protocol: ProtocolAnthropic}, key: testKey},
 		{name: "endpoint without scheme", spec: v1alpha1.AdvisorModel{Endpoint: "models.example/v1"}, key: testKey},
 		{name: "endpoint with another scheme", spec: v1alpha1.AdvisorModel{Endpoint: "ftp://models.example/v1"}, key: testKey},
+		{name: "plain http to a remote host", spec: v1alpha1.AdvisorModel{Endpoint: "http://models.example/v1"}, key: testKey},
+		{name: "plain http to a name that starts with localhost", spec: v1alpha1.AdvisorModel{Endpoint: "http://localhost.models.example/v1"}, key: testKey},
+		{name: "plain http to a non-loopback address", spec: v1alpha1.AdvisorModel{Endpoint: "http://10.0.0.1/v1"}, key: testKey},
+		{name: "user and password", spec: v1alpha1.AdvisorModel{Endpoint: "https://user:secret@models.example/v1"}, key: testKey},
+		{name: "user only", spec: v1alpha1.AdvisorModel{Endpoint: "https://user@models.example/v1"}, key: testKey},
+		{name: "user on loopback", spec: v1alpha1.AdvisorModel{Endpoint: "http://user:secret@127.0.0.1:8080"}, key: testKey},
 		{name: "empty key", spec: v1alpha1.AdvisorModel{Endpoint: "https://models.example/v1"}, key: ""},
 		{name: "blank key", spec: v1alpha1.AdvisorModel{Endpoint: "https://models.example/v1"}, key: " \n"},
 	}
@@ -343,6 +428,23 @@ func TestNew_RejectsInvalidSpec(t *testing.T) {
 			require.Error(t, err)
 			assert.Nil(t, c)
 			assert.NotContains(t, err.Error(), "models.example", "New must not put the endpoint in its error")
+			assert.NotContains(t, err.Error(), "secret")
+		})
+	}
+}
+
+func TestNew_AcceptsHTTPOnlyOnLoopback(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://models.example/v1",
+		"http://localhost:8080/v1",
+		"http://LOCALHOST:8080",
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080/v1",
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			c, err := New(&v1alpha1.AdvisorModel{Endpoint: endpoint}, testKey)
+			require.NoError(t, err)
+			assert.NotNil(t, c)
 		})
 	}
 }
@@ -572,6 +674,29 @@ func TestDescribe_CapsSamplesAndSendsOnlyTheRequest(t *testing.T) {
 	}
 }
 
+func TestUserMessage_CapsFields(t *testing.T) {
+	req := Request{
+		Signal:       strings.Repeat("s", 300),
+		Kind:         strings.Repeat("k", 300),
+		Namespace:    strings.Repeat("ñ", 300),
+		Container:    strings.Repeat("c", 300),
+		Template:     strings.Repeat("日", 1500),
+		SharePercent: 7,
+		Samples:      []string{"one"},
+	}
+	msg, err := userMessage(req)
+	require.NoError(t, err)
+
+	f := findingFromUserMessage(t, msg)
+	assert.Equal(t, strings.Repeat("s", 253), f.Signal)
+	assert.Equal(t, strings.Repeat("k", 253), f.Kind)
+	assert.Equal(t, strings.Repeat("ñ", 253), f.Namespace)
+	assert.Equal(t, strings.Repeat("c", 253), f.Container)
+	assert.Equal(t, strings.Repeat("日", 1000), f.Template)
+	assert.Equal(t, 7, f.SharePercent)
+	assert.Equal(t, []string{"one"}, f.Samples)
+}
+
 func TestUserMessage_EmptySamples(t *testing.T) {
 	req := sampleRequest()
 	req.Samples = nil
@@ -582,8 +707,37 @@ func TestUserMessage_EmptySamples(t *testing.T) {
 
 func TestDescribe_ErrorDoesNotContainKey(t *testing.T) {
 	for _, protocol := range protocols {
-		t.Run(protocol+"/status", func(t *testing.T) {
-			// The server echoes the credential it received, as a careless gateway might.
+		t.Run(protocol+"/error envelope", func(t *testing.T) {
+			// The server echoes the credential it received in its error envelope, as a
+			// careless gateway might.
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := json.Marshal(map[string]any{
+					"type": "error",
+					"error": map[string]string{
+						"type":    "authentication_error",
+						"message": "invalid credential " + r.Header.Get("x-api-key") + r.Header.Get("Authorization"),
+					},
+				})
+				if err != nil {
+					http.Error(w, "encode error", http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write(b)
+			}))
+			t.Cleanup(srv.Close)
+
+			_, err := newClient(t, protocol, srv.URL+"/v1").Describe(context.Background(), sampleRequest())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "401")
+			assert.Contains(t, err.Error(), "authentication_error")
+			assert.Contains(t, err.Error(), "invalid credential")
+			assert.Contains(t, err.Error(), "[redacted]")
+			assert.NotContains(t, err.Error(), testKey)
+			assert.NotContains(t, fmt.Sprintf("%+v %#v", err, err), testKey)
+		})
+
+		t.Run(protocol+"/raw body", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = fmt.Fprintf(w, "invalid credential x-api-key=%q authorization=%q",
@@ -593,9 +747,7 @@ func TestDescribe_ErrorDoesNotContainKey(t *testing.T) {
 
 			_, err := newClient(t, protocol, srv.URL+"/v1").Describe(context.Background(), sampleRequest())
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "401")
-			assert.Contains(t, err.Error(), "invalid credential")
-			assert.NotContains(t, err.Error(), testKey)
+			assert.Equal(t, "model endpoint returned status 401", err.Error())
 			assert.NotContains(t, fmt.Sprintf("%+v %#v", err, err), testKey)
 		})
 
@@ -614,14 +766,72 @@ func TestDescribe_ErrorDoesNotContainKey(t *testing.T) {
 	}
 }
 
-func TestDescribe_NonSuccessStatusCarriesShortBody(t *testing.T) {
-	srv := stub(t, http.StatusInternalServerError, strings.Repeat("x", 1000), nil)
-
-	_, err := newClient(t, ProtocolAnthropic, srv.URL).Describe(context.Background(), sampleRequest())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "500")
-	assert.Contains(t, err.Error(), "xxxx")
-	assert.LessOrEqual(t, strings.Count(err.Error(), "x"), 200)
+func TestDescribe_NonSuccessStatusCarriesOnlyTheErrorEnvelope(t *testing.T) {
+	// A JSON-escaped newline, which the error must turn into a space.
+	longMessage := strings.Repeat("m", 150) + `\n` + strings.Repeat("m", 150)
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "anthropic envelope",
+			status:  529,
+			body:    `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			wantErr: "model endpoint returned status 529: overloaded_error: Overloaded",
+		},
+		{
+			name:    "openai envelope",
+			status:  http.StatusTooManyRequests,
+			body:    `{"error":{"message":"Rate limit reached","type":"requests","param":null,"code":"rate_limit_exceeded"}}`,
+			wantErr: "model endpoint returned status 429: requests: Rate limit reached",
+		},
+		{
+			name:    "envelope with a message only",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"message":"bad request"}}`,
+			wantErr: "model endpoint returned status 400: bad request",
+		},
+		{
+			name:    "long message with a newline",
+			status:  http.StatusBadRequest,
+			body:    `{"error":{"type":"` + strings.Repeat("t", 300) + `","message":"` + longMessage + `"}}`,
+			wantErr: "model endpoint returned status 400: " + strings.Repeat("t", 200) + ": " + strings.Repeat("m", 150) + " " + strings.Repeat("m", 49),
+		},
+		{
+			name:    "raw body",
+			status:  http.StatusInternalServerError,
+			body:    strings.Repeat("x", 1000),
+			wantErr: "model endpoint returned status 500",
+		},
+		{
+			name:    "html body",
+			status:  http.StatusBadGateway,
+			body:    "<html><body>upstream gateway at internal-host failed</body></html>",
+			wantErr: "model endpoint returned status 502",
+		},
+		{
+			name:    "error is a string",
+			status:  http.StatusUnauthorized,
+			body:    `{"error":"Unauthorized"}`,
+			wantErr: "model endpoint returned status 401",
+		},
+		{
+			name:    "empty envelope",
+			status:  http.StatusUnauthorized,
+			body:    `{"error":{}}`,
+			wantErr: "model endpoint returned status 401",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := stub(t, tc.status, tc.body, nil)
+			_, err := newClient(t, ProtocolAnthropic, srv.URL).Describe(context.Background(), sampleRequest())
+			require.Error(t, err)
+			assert.Equal(t, tc.wantErr, err.Error())
+		})
+	}
 }
 
 func TestDescribe_DoesNotFollowRedirects(t *testing.T) {

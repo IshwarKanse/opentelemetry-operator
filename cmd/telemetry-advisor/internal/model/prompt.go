@@ -15,6 +15,11 @@ const (
 	maxSamples = 3
 	// maxSampleRunes is how many characters of each sample reach the model.
 	maxSampleRunes = 300
+	// maxTemplateRunes is how many characters of the template reach the model.
+	maxTemplateRunes = 1000
+	// maxFieldRunes is how many characters of the signal, kind, namespace and container
+	// reach the model; 253 is the longest Kubernetes name.
+	maxFieldRunes = 253
 )
 
 // systemPrompt tells the model what to do with a finding and what to answer.
@@ -44,7 +49,8 @@ type finding struct {
 }
 
 // userMessage renders r for the model, with at most maxSamples samples, each cut to
-// maxSampleRunes characters.
+// maxSampleRunes characters, the template cut to maxTemplateRunes and the other text
+// fields cut to maxFieldRunes.
 func userMessage(r Request) (string, error) {
 	samples := make([]string, 0, maxSamples)
 	for _, s := range r.Samples {
@@ -59,11 +65,11 @@ func userMessage(r Request) (string, error) {
 	// Log lines often hold <, > and &; keep them readable for the model.
 	enc.SetEscapeHTML(false)
 	err := enc.Encode(finding{
-		Signal:       r.Signal,
-		Kind:         r.Kind,
-		Namespace:    r.Namespace,
-		Container:    r.Container,
-		Template:     r.Template,
+		Signal:       truncateRunes(r.Signal, maxFieldRunes),
+		Kind:         truncateRunes(r.Kind, maxFieldRunes),
+		Namespace:    truncateRunes(r.Namespace, maxFieldRunes),
+		Container:    truncateRunes(r.Container, maxFieldRunes),
+		Template:     truncateRunes(r.Template, maxTemplateRunes),
 		SharePercent: r.SharePercent,
 		Samples:      samples,
 	})
