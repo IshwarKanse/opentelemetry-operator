@@ -4,6 +4,7 @@
 package collector
 
 import (
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
 	"github.com/open-telemetry/opentelemetry-operator/internal/components"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
@@ -16,6 +17,7 @@ import (
 // its spec.config with the operand TLS defaults applied, when a TLS profile is configured, and,
 // when the operator.telemetrypolicy feature gate is enabled, the processors of the telemetry
 // policies that select the collector. The outcomes report what happened to each selected policy.
+// A sidecar collector gets no policy processors: every selected policy is reported unsupported.
 //
 // It is the one place the operator changes a collector's configuration. The ConfigMap and the
 // volume that mounts it both use it, so that their ConfigMap names agree. params.OtelCol is not
@@ -35,7 +37,27 @@ func EffectiveConfig(params manifests.Params) (v1beta1.Config, []telemetrypolicy
 
 	var outcomes []telemetrypolicy.Outcome
 	if featuregate.EnableTelemetryPolicy.IsEnabled() {
-		outcomes = telemetrypolicy.Apply(cfg, telemetrypolicy.Select(params.TelemetryPolicies, params.OtelCol))
+		selected := telemetrypolicy.Select(params.TelemetryPolicies, params.OtelCol)
+		if params.OtelCol.Spec.Mode == v1beta1.ModeSidecar {
+			outcomes = sidecarOutcomes(selected)
+		} else {
+			outcomes = telemetrypolicy.Apply(cfg, selected)
+		}
 	}
 	return *cfg, outcomes, nil
+}
+
+// sidecarOutcomes reports every policy as unsupported. Sidecars are injected from the collector's
+// own spec (pkg/sidecar), not from its ConfigMap, so a policy processor would never reach them.
+func sidecarOutcomes(policies []v1alpha1.TelemetryPolicy) []telemetrypolicy.Outcome {
+	outcomes := make([]telemetrypolicy.Outcome, 0, len(policies))
+	for _, p := range policies {
+		outcomes = append(outcomes, telemetrypolicy.Outcome{
+			Policy:  p.Name,
+			Applied: false,
+			Reason:  telemetrypolicy.ReasonUnsupported,
+			Message: "sidecar collectors are not supported",
+		})
+	}
+	return outcomes
 }

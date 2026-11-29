@@ -428,3 +428,40 @@ func TestConfigMap_TelemetryPolicyGateDisabled(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, noPolicy, actual)
 }
+
+func TestConfigMap_TelemetryPolicySidecarMode(t *testing.T) {
+	setTelemetryPolicyGate(t, true)
+	sidecarParams := func(t *testing.T) manifests.Params {
+		params := logsPipelineParams(t)
+		params.OtelCol.Spec.Mode = v1beta1.ModeSidecar
+		return params
+	}
+	noPolicy, err := ConfigMap(sidecarParams(t))
+	require.NoError(t, err)
+	params := sidecarParams(t)
+	otherCollector := dropLogsPolicyFor("c-other-collector", "^DEBUG")
+	otherCollector.Spec.TargetRefs = []v1alpha1.TelemetryTargetRef{{Name: "other"}}
+	params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{
+		dropLogsPolicyFor("b-drop-trace", "^TRACE"),
+		otherCollector,
+		dropLogsPolicyFor("a-drop-debug", "^DEBUG"),
+	}
+
+	actual, err := ConfigMap(params)
+
+	require.NoError(t, err)
+	assert.Equal(t, noPolicy, actual)
+	assert.NotContains(t, actual.Annotations, telemetrypolicy.AnnotationAppliedPolicies)
+
+	_, outcomes, err := EffectiveConfig(params)
+	require.NoError(t, err)
+	unsupported := func(name string) telemetrypolicy.Outcome {
+		return telemetrypolicy.Outcome{
+			Policy:  name,
+			Applied: false,
+			Reason:  telemetrypolicy.ReasonUnsupported,
+			Message: "sidecar collectors are not supported",
+		}
+	}
+	assert.Equal(t, []telemetrypolicy.Outcome{unsupported("a-drop-debug"), unsupported("b-drop-trace")}, outcomes)
+}

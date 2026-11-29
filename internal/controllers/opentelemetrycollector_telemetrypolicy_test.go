@@ -75,6 +75,28 @@ func TestGetParams_TelemetryPolicies(t *testing.T) {
 		assert.False(t, listed)
 	})
 
+	t.Run("a collector being deleted does not list policies", func(t *testing.T) {
+		setGate(t, true)
+		listed := false
+		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).
+			WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*v1alpha1.TelemetryPolicyList); ok {
+					listed = true
+					return errors.New("list failed")
+				}
+				return c.List(ctx, list, opts...)
+			}}).Build()
+		deleting := *instance.DeepCopy()
+		now := metav1.Now()
+		deleting.DeletionTimestamp = &now
+
+		params, err := reconciler(cl).GetParams(t.Context(), deleting)
+
+		require.NoError(t, err)
+		assert.Empty(t, params.TelemetryPolicies)
+		assert.False(t, listed)
+	})
+
 	t.Run("a list error fails GetParams", func(t *testing.T) {
 		setGate(t, true)
 		listErr := errors.New("list failed")

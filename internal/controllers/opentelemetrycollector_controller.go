@@ -175,7 +175,9 @@ func (r *OpenTelemetryCollectorReconciler) GetParams(ctx context.Context, instan
 	}
 	p.TargetAllocator = targetAllocator
 
-	if featuregate.EnableTelemetryPolicy.IsEnabled() {
+	// A collector being deleted needs no policies, and skipping the list keeps a failing list
+	// from stalling its finalizer.
+	if featuregate.EnableTelemetryPolicy.IsEnabled() && instance.DeletionTimestamp == nil {
 		// A failed list fails the reconcile, so that it is retried: building the collector
 		// without its policies would silently change its configuration.
 		policies := &v1alpha1.TelemetryPolicyList{}
