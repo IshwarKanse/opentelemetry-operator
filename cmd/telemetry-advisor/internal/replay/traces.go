@@ -26,7 +26,7 @@ import (
 func runTraces(ctx context.Context, res Result, component string, config map[string]any, traces ptrace.Traces, r protect.Rules, maxBytes int) Result {
 	var protectedIn, protectedOut int64
 	var message string
-	skipped, err := forEachTraceChunk(traces, r, maxBytes, func(c traceChunk) bool {
+	skipped, skippedProtected, err := forEachTraceChunkCounted(traces, r, maxBytes, func(c traceChunk) bool {
 		out := ottlrun.Run(ctx, ottlrun.Request{
 			Component: component,
 			Config:    config,
@@ -50,6 +50,7 @@ func runTraces(ctx context.Context, res Result, component string, config map[str
 		return true
 	})
 	res.Skipped = skipped
+	res.SkippedProtected = skippedProtected
 	switch {
 	case err != nil:
 		return engineError(res, fmt.Sprintf("split the sample: %v", err))
@@ -177,14 +178,19 @@ type sampleTrace struct {
 // Traces are packed by an estimate of their JSON size; the limit is enforced on the marshaled
 // document, and a document over the limit is split in two, between traces, until it fits.
 func forEachTraceChunk(traces ptrace.Traces, r protect.Rules, maxBytes int, fn func(traceChunk) bool) (int64, error) {
+	skipped, _, err := forEachTraceChunkCounted(traces, r, maxBytes, fn)
+	return skipped, err
+}
+
+// forEachTraceChunkCounted is forEachTraceChunk that also returns the number of spans of skipped
+// traces that r protects.
+func forEachTraceChunkCounted(traces ptrace.Traces, r protect.Rules, maxBytes int, fn func(traceChunk) bool) (skipped, skippedProtected int64, err error) {
 	if traces == (ptrace.Traces{}) {
-		return 0, nil
+		return 0, 0, nil
 	}
 	c := &traceChunker{traces: traces, rules: r, maxBytes: maxBytes, fn: fn, groupSizes: map[groupRef]int{}}
-	if err := c.run(); err != nil {
-		return c.skipped, err
-	}
-	return c.skipped, nil
+	err = c.run()
+	return c.skipped, c.skippedProtected, err
 }
 
 type traceChunker struct {
@@ -195,6 +201,8 @@ type traceChunker struct {
 	marshaler  ptrace.JSONMarshaler
 	skipped    int64
 	groupSizes map[groupRef]int
+	// skippedProtected is the number of spans of skipped traces that the rules protect.
+	skippedProtected int64
 }
 
 // run groups the spans into traces, packs the traces into documents and flushes each. It stops
@@ -332,6 +340,9 @@ func (c *traceChunker) flush(batch []*sampleTrace) (bool, error) {
 	if len(doc) > c.maxBytes {
 		if len(batch) == 1 {
 			c.skipped += int64(len(batch[0].refs))
+			if batch[0].protected {
+				c.skippedProtected += int64(len(batch[0].refs))
+			}
 			return true, nil
 		}
 		half := len(batch) / 2

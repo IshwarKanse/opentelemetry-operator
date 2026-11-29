@@ -5,8 +5,9 @@
 // collectors that a TelemetryAdvisor selects. The operator runs it, one Deployment per
 // TelemetryAdvisor, and the collectors' tap sends to it over OTLP/gRPC.
 //
-// For now it keeps a window of what it receives from each collector and logs how much it has
-// received; the analysis comes later.
+// It keeps a window of what it receives from each collector. First after --first-analysis, then
+// every --interval, it analyzes each collector's window, proves a candidate TelemetryPolicy for
+// each finding by replaying it, and publishes the proven ones as TelemetryRecommendations.
 package main
 
 import (
@@ -17,6 +18,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,17 +37,20 @@ const (
 	reportInterval = 10 * time.Second
 	// shutdownTimeout bounds how long the advisor waits for in-flight exports when it stops.
 	shutdownTimeout = 5 * time.Second
+	// defaultFirstAnalysis is how long the advisor receives telemetry before its first analysis.
+	defaultFirstAnalysis = 2 * time.Minute
 )
 
 // options are the advisor's command-line flags.
 type options struct {
-	namespace    string
-	advisor      string
-	listen       string
-	interval     time.Duration
-	kubeconfig   string
-	modelKeyFile string
-	zap          zap.Options
+	namespace     string
+	advisor       string
+	listen        string
+	interval      time.Duration
+	firstAnalysis time.Duration
+	kubeconfig    string
+	modelKeyFile  string
+	zap           zap.Options
 }
 
 func main() {
@@ -68,6 +73,7 @@ func advisorMain(args []string) int {
 		"advisor", opts.advisor,
 		"listen", opts.listen,
 		"interval", opts.interval.String(),
+		"firstAnalysis", opts.firstAnalysis.String(),
 		"kubeconfig", opts.kubeconfig,
 		// Only whether a key file was given: the advisor never logs the key.
 		"modelKeyFile", opts.modelKeyFile != "",
@@ -91,6 +97,7 @@ func parseFlags(args []string) (options, error) {
 	flags.StringVar(&opts.advisor, "advisor", "", "The name of the TelemetryAdvisor.")
 	flags.StringVar(&opts.listen, "listen", ":4317", "The address on which to receive OTLP over gRPC.")
 	flags.DurationVar(&opts.interval, "interval", 10*time.Minute, "How often to analyze the received telemetry.")
+	flags.DurationVar(&opts.firstAnalysis, "first-analysis", defaultFirstAnalysis, "How long to receive telemetry before the first analysis.")
 	flags.StringVar(&opts.kubeconfig, "kubeconfig", "", "Path to a kubeconfig file, to run the advisor outside a cluster.")
 	flags.StringVar(&opts.modelKeyFile, "model-key-file", "", "Path to a file that holds the model API key.")
 	zapFlags := goflag.NewFlagSet("zap", goflag.ContinueOnError)
@@ -107,20 +114,36 @@ func parseFlags(args []string) (options, error) {
 		return options{}, errors.New("--advisor is required")
 	case opts.interval <= 0:
 		return options{}, errors.New("--interval must be positive")
+	case opts.firstAnalysis < 0:
+		return options{}, errors.New("--first-analysis must not be negative")
 	}
 	return opts, nil
 }
 
-// run receives OTLP on opts.listen until ctx is done.
+// run receives OTLP on opts.listen and runs the analysis passes until ctx is done.
 func run(ctx context.Context, opts options, logger logr.Logger) error {
+	c, err := newKubeClient(opts.kubeconfig)
+	if err != nil {
+		return fmt.Errorf("failed to create the Kubernetes client: %w", err)
+	}
 	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", opts.listen)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", opts.listen, err)
 	}
-	// The advisor has no Kubernetes client yet to read its TelemetryAdvisor, so the store keeps
-	// the default window; the analysis loop will set spec.sampling's EffectiveWindow.
+	// The store keeps the default window until the first pass reads spec.sampling.window.
 	store := intake.NewStore(v1alpha1.AdvisorSampling{}.EffectiveWindow())
-	return serve(ctx, lis, intake.NewReceiver(store, logger), logger, reportInterval)
+	a := newAnalyzer(c, store, opts, logger)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		runLoop(ctx, opts.firstAnalysis, opts.interval, a.pass)
+	})
+	err = serve(ctx, lis, intake.NewReceiver(store, logger), logger, reportInterval)
+	cancel()
+	wg.Wait()
+	return err
 }
 
 // serve receives OTLP on lis into receiver, and logs what each collector has sent every

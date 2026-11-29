@@ -170,6 +170,12 @@ func insertProcessor(processors []string, id string) []string {
 	return slices.Concat(processors[:i], []string{id}, processors[i:])
 }
 
+// EscapeDollars returns a copy of v in which every "$" of a string value is doubled, exactly as
+// Apply writes a rendered processor configuration into the collector configuration.
+func EscapeDollars(v any) any {
+	return escapeDollars(v)
+}
+
 // escapeDollars returns a copy of v in which every "$" of a string value is doubled, so that the
 // collector's confmap, which expands "${...}" and turns "$$" into "$", reads the original value.
 func escapeDollars(v any) any {

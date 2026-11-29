@@ -56,6 +56,10 @@ type Result struct {
 	// than ottlrun.MaxInputBytes as an OTLP JSON document. For a trace policy, it is the number
 	// of spans of the traces that are each larger alone.
 	Skipped int64
+	// SkippedProtected is the number of skipped records that the protection rules protect: for a
+	// trace policy, the spans of skipped traces that hold a span with an error status when the
+	// rules protect such traces. The replay cannot prove that a policy keeps them.
+	SkippedProtected int64
 	// EngineVersion is the version of the contrib processors that ran the policy.
 	EngineVersion string
 	// Accepted is true when the processor dropped records, no protected record, and no orphaned
@@ -94,7 +98,7 @@ func Run(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r pro
 
 	var protectedIn, protectedOut int64
 	var message string
-	skipped, err := forEachChunk(s.Logs, r, ottlrun.MaxInputBytes, func(c chunk) bool {
+	skipped, skippedProtected, err := forEachChunkCounted(s.Logs, r, ottlrun.MaxInputBytes, func(c chunk) bool {
 		out := ottlrun.Run(ctx, ottlrun.Request{
 			Component: component,
 			Config:    config,
@@ -117,6 +121,7 @@ func Run(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r pro
 		return true
 	})
 	res.Skipped = skipped
+	res.SkippedProtected = skippedProtected
 	switch {
 	case err != nil:
 		return engineError(res, fmt.Sprintf("split the sample: %v", err))

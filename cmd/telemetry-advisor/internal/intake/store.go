@@ -98,6 +98,18 @@ func NewStore(window time.Duration) *Store {
 	}
 }
 
+// SetWindow changes the window of the store, as the advisor's spec.sampling.window changes. A
+// window that is zero or negative is the advisor's default window. Records older than the new
+// window leave the store at its next use.
+func (s *Store) SetWindow(window time.Duration) {
+	if window <= 0 {
+		window = v1alpha1.DefaultAdvisorSamplingWindow
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.window = window
+}
+
 // AddLogs stores a copy of the log records l that collector sent, without the tap's
 // telemetryadvisor.rand attribute. It ignores a collector beyond MaxCollectors.
 func (s *Store) AddLogs(collector string, l plog.Logs) {

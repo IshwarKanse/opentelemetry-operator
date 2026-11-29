@@ -364,3 +364,15 @@ func TestApply_EscapesDollarsForConfmap(t *testing.T) {
 		})
 	}
 }
+
+func TestEscapeDollars_MatchesApply(t *testing.T) {
+	policy := dropLogsPolicy("dollar", "^GET ${x} /healthz$")
+	cfg := testConfig([]string{"batch"}, map[string][]string{"logs": {"batch"}})
+
+	outcomes := telemetrypolicy.Apply(cfg, []v1alpha1.TelemetryPolicy{policy})
+	require.Len(t, outcomes, 1)
+	require.True(t, outcomes[0].Applied, outcomes[0].Message)
+
+	r := rendered(t, policy)
+	assert.Equal(t, cfg.Processors.Object[r.ProcessorID], telemetrypolicy.EscapeDollars(r.Config))
+}

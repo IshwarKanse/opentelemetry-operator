@@ -288,3 +288,23 @@ func TestStore_EmptyAdds(t *testing.T) {
 
 	assert.Empty(t, s.Collectors())
 }
+
+func TestStore_SetWindow(t *testing.T) {
+	s, clk := newTestStore(6 * time.Hour)
+	s.AddLogs("gw", logsWithBodies("old"))
+	clk.advance(2 * time.Hour)
+	s.AddLogs("gw", logsWithBodies("new"))
+	clk.advance(30 * time.Minute)
+
+	// A shorter window drops the older records at the next read.
+	s.SetWindow(time.Hour)
+	sample := s.Snapshot("gw")
+	assert.Equal(t, []string{"new"}, bodies(sample.Logs))
+	assert.Equal(t, clk.now().Add(-time.Hour), sample.Since)
+
+	// Zero or negative is the default window.
+	for _, window := range []time.Duration{0, -time.Minute} {
+		s.SetWindow(window)
+		assert.Equal(t, 6*time.Hour, s.window)
+	}
+}

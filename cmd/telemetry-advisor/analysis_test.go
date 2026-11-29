@@ -1,0 +1,644 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.uber.org/zap/zapcore"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/analyze"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/candidate"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/intake"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/model"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/protect"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/publish"
+	"github.com/open-telemetry/opentelemetry-operator/cmd/telemetry-advisor/internal/replay"
+)
+
+// The tests in this file do not run in parallel: ottlrun runs one replay at a time.
+
+const (
+	testNamespace = "observability"
+	testAdvisor   = "advisor"
+	testCollector = "gw"
+	testSecret    = "advisor-model"
+	// testKey is a made-up model key that the tests look for in every log line and object.
+	testKey = "test-model-key-7f3a9c1e-not-a-real-key"
+)
+
+// globalLogs captures what the packages that log through controller-runtime's logger write,
+// such as analyze, at every verbosity.
+var globalLogs syncBuffer
+
+func TestMain(m *testing.M) {
+	ctrllog.SetLogger(zap.New(zap.WriteTo(&globalLogs), zap.Level(zapcore.Level(-10))))
+	os.Exit(m.Run())
+}
+
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s, err := newScheme()
+	require.NoError(t, err)
+	return s
+}
+
+func testAdvisorObject(m *v1alpha1.AdvisorModel) *v1alpha1.TelemetryAdvisor {
+	return &v1alpha1.TelemetryAdvisor{
+		ObjectMeta: metav1.ObjectMeta{Name: testAdvisor, Namespace: testNamespace, UID: types.UID("advisor-uid")},
+		Spec:       v1alpha1.TelemetryAdvisorSpec{Model: m},
+		Status:     v1alpha1.TelemetryAdvisorStatus{Collectors: []v1alpha1.AdvisorCollectorStatus{{Name: testCollector}}},
+	}
+}
+
+func modelSecret() *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: testSecret, Namespace: testNamespace},
+		Data:       map[string][]byte{modelKeySecretKey: []byte(testKey)},
+	}
+}
+
+func newFakeClient(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) client.Client {
+	t.Helper()
+	b := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(objs...).
+		WithStatusSubresource(&v1alpha1.TelemetryRecommendation{}, &v1alpha1.TelemetryAdvisor{}, &v1alpha1.TelemetryPolicy{})
+	if funcs != nil {
+		b = b.WithInterceptorFuncs(*funcs)
+	}
+	return b.Build()
+}
+
+func readProbeLogs(t *testing.T) plog.Logs {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("internal", "testdata", "logs-probe.json"))
+	require.NoError(t, err)
+	logs, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(data)
+	require.NoError(t, err)
+	return logs
+}
+
+func probeStore(t *testing.T) *intake.Store {
+	t.Helper()
+	store := intake.NewStore(time.Hour)
+	store.AddLogs(testCollector, readProbeLogs(t))
+	return store
+}
+
+func newTestAnalyzer(t *testing.T, c client.Client, store *intake.Store) (*analyzer, *syncBuffer) {
+	t.Helper()
+	var logs syncBuffer
+	a := newAnalyzer(c, store, options{namespace: testNamespace, advisor: testAdvisor}, zap.New(zap.WriteTo(&logs), zap.Level(zapcore.Level(-10))))
+	a.publisher.MetricsURL = func(collector, namespace string) string {
+		t.Errorf("the pass scraped the metrics of %s/%s", namespace, collector)
+		return "http://127.0.0.1:1/metrics"
+	}
+	return a, &logs
+}
+
+func recommendations(t *testing.T, c client.Client) []v1alpha1.TelemetryRecommendation {
+	t.Helper()
+	var list v1alpha1.TelemetryRecommendationList
+	require.NoError(t, c.List(context.Background(), &list, client.InNamespace(testNamespace)))
+	return list.Items
+}
+
+func probeRecommendation(t *testing.T, c client.Client) v1alpha1.TelemetryRecommendation {
+	t.Helper()
+	for _, rec := range recommendations(t, c) {
+		if strings.Contains(rec.Spec.Manifest, "healthz") {
+			return rec
+		}
+	}
+	require.FailNow(t, "no recommendation for the probe finding")
+	return v1alpha1.TelemetryRecommendation{}
+}
+
+// modelServer is an Anthropic Messages API test server. reply returns the status and the model's
+// text for a finding.
+type modelServer struct {
+	*httptest.Server
+	calls    atomic.Int32
+	mu       sync.Mutex
+	requests []map[string]any
+}
+
+func newModelServer(t *testing.T, reply func(f map[string]any) (int, string)) *modelServer {
+	t.Helper()
+	s := &modelServer{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.calls.Add(1)
+		if r.Header.Get("x-api-key") != testKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`))
+			return
+		}
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) || !assert.Len(t, req.Messages, 1) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, payload, _ := strings.Cut(req.Messages[0].Content, "\n")
+		var finding map[string]any
+		assert.NoError(t, json.Unmarshal([]byte(payload), &finding))
+		s.mu.Lock()
+		s.requests = append(s.requests, finding)
+		s.mu.Unlock()
+
+		status, text := reply(finding)
+		w.WriteHeader(status)
+		if status != http.StatusOK {
+			_, _ = w.Write([]byte(text))
+			return
+		}
+		body, err := json.Marshal(map[string]any{
+			"stop_reason": "end_turn",
+			"content":     []map[string]any{{"type": "text", "text": text}},
+		})
+		assert.NoError(t, err)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// modelTitle is the title the test model gives every finding.
+const modelTitle = "Kubelet health probes"
+
+func describedAs(risk, regex string) func(map[string]any) (int, string) {
+	return func(map[string]any) (int, string) {
+		out, _ := json.Marshal(map[string]string{"title": modelTitle, "explanation": "Repeated lines that carry no signal.", "risk": risk, "regex": regex})
+		return http.StatusOK, string(out)
+	}
+}
+
+func (s *modelServer) spec() *v1alpha1.AdvisorModel {
+	return &v1alpha1.AdvisorModel{Protocol: model.ProtocolAnthropic, Endpoint: s.URL, Name: model.DefaultModelName, CredentialsSecret: testSecret}
+}
+
+func TestPass_PublishesRuleBasedRecommendations(t *testing.T) {
+	c := newFakeClient(t, nil, testAdvisorObject(nil))
+	a, logs := newTestAnalyzer(t, c, probeStore(t))
+
+	a.pass(context.Background())
+
+	rec := probeRecommendation(t, c)
+	assert.Equal(t, v1alpha1.RecommendationStateProposed, rec.Status.State)
+	assert.Equal(t, "Health probe logs in ingress-nginx/controller", rec.Spec.Title)
+	assert.Equal(t, v1alpha1.RecommendationRiskLow, rec.Spec.Risk)
+	assert.NotContains(t, rec.Annotations, v1alpha1.AdvisorAnnotationDescribedFingerprint)
+	assert.Equal(t, int64(600), rec.Spec.Replay.RecordsDropped)
+	assert.Equal(t, int64(1000), rec.Spec.Evidence.RecordsSampled)
+	assert.Equal(t, "6h0m0s", rec.Spec.Evidence.Window)
+	assert.Equal(t, testCollector+"-"+rec.Spec.Fingerprint, rec.Name)
+
+	var adv v1alpha1.TelemetryAdvisor
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testAdvisor}, &adv))
+	require.Len(t, adv.Status.Collectors, 1)
+	assert.Equal(t, int32(len(recommendations(t, c))), adv.Status.Collectors[0].Findings)
+	assert.Equal(t, int64(1000), adv.Status.Collectors[0].RecordsSampled)
+	assert.False(t, adv.Status.Collectors[0].LastAnalysis.IsZero())
+	assert.Contains(t, logs.String(), `"skipped":0`, "the pass logs the skipped records")
+}
+
+func TestPass_HonoursSignals(t *testing.T) {
+	adv := testAdvisorObject(nil)
+	adv.Spec.Signals = []string{"traces"}
+	c := newFakeClient(t, nil, adv)
+	a, _ := newTestAnalyzer(t, c, probeStore(t))
+
+	a.pass(context.Background())
+
+	assert.Empty(t, recommendations(t, c))
+}
+
+func TestPass_DescribeCachePreventsSecondCall(t *testing.T) {
+	srv := newModelServer(t, describedAs("Medium", ""))
+	c := newFakeClient(t, nil, testAdvisorObject(srv.spec()), modelSecret())
+	a, _ := newTestAnalyzer(t, c, probeStore(t))
+
+	a.pass(context.Background())
+	published := len(recommendations(t, c))
+	require.Positive(t, published)
+	require.Equal(t, int32(published), srv.calls.Load(), "one call per published finding")
+
+	a.pass(context.Background())
+	a.pass(context.Background())
+
+	assert.Equal(t, int32(published), srv.calls.Load(), "no second call for a described fingerprint")
+	rec := probeRecommendation(t, c)
+	assert.Equal(t, modelTitle, rec.Spec.Title)
+	assert.Equal(t, v1alpha1.RecommendationRiskMedium, rec.Spec.Risk, "the model's risk")
+	assert.Equal(t, rec.Spec.Fingerprint, rec.Annotations[v1alpha1.AdvisorAnnotationDescribedFingerprint])
+}
+
+func TestPass_ModelGetsSamplesOnlyWhenIncluded(t *testing.T) {
+	for _, include := range []bool{true, false} {
+		t.Run(fmt.Sprint(include), func(t *testing.T) {
+			srv := newModelServer(t, describedAs("Low", ""))
+			adv := testAdvisorObject(srv.spec())
+			adv.Spec.Evidence.IncludeSamples = new(include)
+			c := newFakeClient(t, nil, adv, modelSecret())
+			a, _ := newTestAnalyzer(t, c, probeStore(t))
+
+			a.pass(context.Background())
+
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			require.NotEmpty(t, srv.requests)
+			var probe map[string]any
+			for _, r := range srv.requests {
+				if strings.Contains(fmt.Sprint(r["template"]), "healthz") {
+					probe = r
+				}
+			}
+			require.NotNil(t, probe)
+			assert.Equal(t, "ingress-nginx", probe["namespace"])
+			assert.Equal(t, "controller", probe["container"])
+			assert.Equal(t, "probe", probe["kind"])
+			if include {
+				assert.NotEmpty(t, probe["samples"])
+			} else {
+				assert.Empty(t, probe["samples"])
+			}
+		})
+	}
+}
+
+func TestPass_ModelErrorFallsBackToRuleBasedText(t *testing.T) {
+	var failing atomic.Bool
+	failing.Store(true)
+	good := describedAs("Low", "")
+	srv := newModelServer(t, func(f map[string]any) (int, string) {
+		if failing.Load() {
+			return http.StatusInternalServerError, `{"type":"error","error":{"type":"api_error","message":"overloaded"}}`
+		}
+		return good(f)
+	})
+	c := newFakeClient(t, nil, testAdvisorObject(srv.spec()), modelSecret())
+	a, logs := newTestAnalyzer(t, c, probeStore(t))
+
+	a.pass(context.Background())
+
+	rec := probeRecommendation(t, c)
+	assert.Equal(t, "Health probe logs in ingress-nginx/controller", rec.Spec.Title)
+	assert.Equal(t, v1alpha1.RecommendationRiskLow, rec.Spec.Risk)
+	assert.NotContains(t, rec.Annotations, v1alpha1.AdvisorAnnotationDescribedFingerprint)
+	assert.Contains(t, logs.String(), "model endpoint returned status 500")
+
+	// A later pass asks again.
+	failing.Store(false)
+	a.pass(context.Background())
+	assert.Equal(t, modelTitle, probeRecommendation(t, c).Spec.Title)
+}
+
+func TestPass_TighterRegexAdopted(t *testing.T) {
+	tighter := `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`
+	srv := newModelServer(t, func(f map[string]any) (int, string) {
+		regex := ""
+		if strings.Contains(fmt.Sprint(f["template"]), "healthz") {
+			regex = tighter
+		}
+		return describedAs("Low", regex)(f)
+	})
+	c := newFakeClient(t, nil, testAdvisorObject(srv.spec()), modelSecret())
+	a, _ := newTestAnalyzer(t, c, probeStore(t))
+
+	a.pass(context.Background())
+
+	rec := probeRecommendation(t, c)
+	assertBodyRegex(t, rec, tighter)
+	assert.Equal(t, int64(600), rec.Spec.Replay.RecordsDropped)
+	assert.Contains(t, rec.Spec.Manifest, `\d\.\d{3}s`)
+
+	// The next pass does not call the model again, and keeps the tighter regex.
+	calls := srv.calls.Load()
+	a.pass(context.Background())
+	assert.Equal(t, calls, srv.calls.Load())
+	assertBodyRegex(t, probeRecommendation(t, c), tighter)
+}
+
+func assertBodyRegex(t *testing.T, rec v1alpha1.TelemetryRecommendation, want string) {
+	t.Helper()
+	require.NotNil(t, rec.Spec.Policy.Log)
+	var regexes []string
+	for _, m := range rec.Spec.Policy.Log.Match {
+		if m.LogField == "body" && m.Regex != nil && !m.Negate {
+			regexes = append(regexes, *m.Regex)
+		}
+	}
+	assert.Equal(t, []string{want}, regexes)
+}
+
+func TestTighten(t *testing.T) {
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{})
+	require.NoError(t, err)
+	sample := intake.Sample{Logs: readProbeLogs(t)}
+	var probe analyze.Finding
+	for _, f := range analyze.Logs(sample.Logs, rules) {
+		if f.Kind == analyze.KindProbe {
+			probe = f
+		}
+	}
+	require.NotEmpty(t, probe.Fingerprint)
+	original := *probe.Match[len(probe.Match)-1].Regex
+
+	for _, tt := range []struct {
+		name, regex, want string
+	}{
+		{name: "narrower, same drops", regex: `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`, want: `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`},
+		{name: "narrower, fewer drops", regex: `^GET /healthz 200 0\.00[0-4]s`, want: `^GET /healthz 200 0\.00[0-4]s`},
+		{name: "broader drops more", regex: `^GET `, want: original},
+		{name: "drops nothing", regex: `^nothing matches this$`, want: original},
+		{name: "not RE2", regex: `^(?=GET)`, want: original},
+		{name: "too long", regex: "^GET /healthz" + strings.Repeat("x?", 500), want: original},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, _ := newTestAnalyzer(t, newFakeClient(t, nil), intake.NewStore(time.Hour))
+			policy := candidate.Policy(probe, testCollector, testNamespace, rules)
+			it := publish.Item{Finding: probe, Policy: policy, Replay: replay.Run(context.Background(), policy, sample, rules)}
+			require.True(t, it.Replay.Accepted)
+			it.Describe = model.Response{Title: "t", Risk: model.RiskLow, Regex: tt.regex}
+
+			a.tighten(context.Background(), &it, sample, rules)
+
+			assert.Equal(t, tt.want, *it.Policy.Spec.Policy.Log.Match[len(probe.Match)-1].Regex)
+			assert.True(t, it.Replay.Accepted)
+			if tt.want == original {
+				assert.Equal(t, int64(600), it.Replay.Dropped)
+			}
+			assert.Equal(t, original, *probe.Match[len(probe.Match)-1].Regex, "the finding is unchanged")
+		})
+	}
+}
+
+func TestPass_KeyNeverLeaks(t *testing.T) {
+	// The model first rejects the key and echoes it, then describes the findings.
+	var echo atomic.Bool
+	echo.Store(true)
+	good := describedAs("Low", "")
+	srv := newModelServer(t, func(f map[string]any) (int, string) {
+		if echo.Load() {
+			return http.StatusUnauthorized, `{"type":"error","error":{"type":"authentication_error","message":"invalid key ` + testKey + `"}}`
+		}
+		return good(f)
+	})
+	c := newFakeClient(t, nil, testAdvisorObject(srv.spec()), modelSecret())
+	a, logs := newTestAnalyzer(t, c, probeStore(t))
+
+	a.pass(context.Background())
+	echo.Store(false)
+	a.pass(context.Background())
+
+	require.Positive(t, srv.calls.Load())
+	require.Contains(t, logs.String(), "authentication_error", "the failed call was logged")
+	assert.NotContains(t, logs.String(), testKey)
+	assert.NotContains(t, globalLogs.String(), testKey)
+	assert.NotContains(t, logs.String(), srv.URL, "the model endpoint stays out of the logs")
+
+	var objects []any
+	for _, rec := range recommendations(t, c) {
+		objects = append(objects, rec)
+	}
+	var adv v1alpha1.TelemetryAdvisor
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testAdvisor}, &adv))
+	objects = append(objects, adv)
+	require.Greater(t, len(objects), 1)
+	for _, obj := range objects {
+		out, err := json.Marshal(obj)
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), testKey)
+	}
+}
+
+func TestPass_NoModelWhenSecretUnreadable(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "forbidden", err: apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, testSecret, errors.New("not labeled"))},
+		{name: "not found", err: apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, testSecret)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newModelServer(t, describedAs("Low", ""))
+			funcs := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					return tt.err
+				}
+				return c.Get(ctx, key, obj, opts...)
+			}}
+			c := newFakeClient(t, funcs, testAdvisorObject(srv.spec()), modelSecret())
+			var logs syncBuffer
+			a := newAnalyzer(c, probeStore(t), options{namespace: testNamespace, advisor: testAdvisor}, zap.New(zap.WriteTo(&logs)))
+
+			a.pass(context.Background())
+			a.pass(context.Background())
+
+			assert.Zero(t, srv.calls.Load())
+			assert.Equal(t, "Health probe logs in ingress-nginx/controller", probeRecommendation(t, c).Spec.Title)
+			assert.Equal(t, 1, strings.Count(logs.String(), "no model this pass"), "logged once at info")
+		})
+	}
+}
+
+func TestPass_ModelKeyFile(t *testing.T) {
+	srv := newModelServer(t, describedAs("Low", ""))
+	keyFile := filepath.Join(t.TempDir(), "key")
+	require.NoError(t, os.WriteFile(keyFile, []byte(testKey+"\n"), 0o600))
+	// No Secret: the key file is enough.
+	c := newFakeClient(t, nil, testAdvisorObject(srv.spec()))
+	a := newAnalyzer(c, probeStore(t), options{namespace: testNamespace, advisor: testAdvisor, modelKeyFile: keyFile}, zap.New(zap.WriteTo(&syncBuffer{})))
+
+	a.pass(context.Background())
+
+	assert.Positive(t, srv.calls.Load())
+	assert.Equal(t, modelTitle, probeRecommendation(t, c).Spec.Title)
+}
+
+func TestPass_CollectorFailureDoesNotStopThePass(t *testing.T) {
+	store := intake.NewStore(time.Hour)
+	store.AddLogs("a", readProbeLogs(t))
+	store.AddLogs("b", readProbeLogs(t))
+	c := newFakeClient(t, nil, testAdvisorObject(nil))
+	a, logs := newTestAnalyzer(t, c, store)
+	a.publisher = nil // Sync panics
+
+	a.pass(context.Background())
+
+	assert.Contains(t, logs.String(), `"collector":"a"`)
+	assert.Contains(t, logs.String(), `"collector":"b"`)
+	assert.Equal(t, 2, strings.Count(logs.String(), "the analysis of a collector failed"))
+}
+
+func TestPass_Traces(t *testing.T) {
+	store := intake.NewStore(time.Hour)
+	store.AddTraces(testCollector, probeAndOrderTraces(300, 20))
+	c := newFakeClient(t, nil, testAdvisorObject(nil))
+	a, _ := newTestAnalyzer(t, c, store)
+
+	a.pass(context.Background())
+
+	recs := recommendations(t, c)
+	require.Len(t, recs, 1)
+	rec := recs[0]
+	assert.Equal(t, analyze.SignalTraces, rec.Spec.Signal)
+	assert.Equal(t, v1alpha1.RecommendationStateProposed, rec.Status.State)
+	assert.Equal(t, int64(300), rec.Spec.Replay.RecordsDropped)
+	require.NotNil(t, rec.Spec.Policy.Trace)
+	assert.Nil(t, rec.Spec.Policy.Log)
+	assert.Equal(t, int64(300+20*2), rec.Spec.Evidence.RecordsSampled)
+}
+
+// probeAndOrderTraces returns probes single-span kubelet probe traces of checkout on /healthz and
+// orders two-span order traces.
+func probeAndOrderTraces(probes, orders int) ptrace.Traces {
+	traces := ptrace.NewTraces()
+	rs := traces.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "checkout")
+	spans := rs.ScopeSpans().AppendEmpty().Spans()
+	id := func(n uint64) (pcommon.TraceID, pcommon.SpanID) {
+		var trace [16]byte
+		var span [8]byte
+		binary.BigEndian.PutUint64(trace[8:], n)
+		binary.BigEndian.PutUint64(span[:], n)
+		return trace, span
+	}
+	for i := range uint64(probes) {
+		trace, span := id(i + 1)
+		s := spans.AppendEmpty()
+		s.SetTraceID(trace)
+		s.SetSpanID(span)
+		s.SetName("GET /healthz")
+		s.Attributes().PutStr("http.route", "/healthz")
+		s.Attributes().PutStr("user_agent.original", "kube-probe/1.31")
+	}
+	for i := range uint64(orders) {
+		trace, root := id(10_000 + i)
+		s := spans.AppendEmpty()
+		s.SetTraceID(trace)
+		s.SetSpanID(root)
+		s.SetName("POST /orders")
+		s.Attributes().PutStr("http.route", "/orders")
+		s.Attributes().PutStr("body", strings.Repeat("x", 200))
+		_, child := id(20_000 + i)
+		c := spans.AppendEmpty()
+		c.SetTraceID(trace)
+		c.SetSpanID(child)
+		c.SetParentSpanID(root)
+		c.SetName("SELECT orders")
+	}
+	return traces
+}
+
+func TestRunLoop_FirstPassThenInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var passes atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		runLoop(ctx, 10*time.Millisecond, 20*time.Millisecond, func(context.Context) {
+			if passes.Add(1) == 3 {
+				cancel()
+			}
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loop did not stop")
+	}
+	assert.Equal(t, int32(3), passes.Load())
+}
+
+func TestRunLoop_WaitsForFirstAnalysis(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var passes atomic.Int32
+
+	runLoop(ctx, time.Hour, time.Hour, func(context.Context) { passes.Add(1) })
+
+	assert.Zero(t, passes.Load())
+}
+
+func TestKubeConfig_NeverFallsBackToTheDefaultKubeconfig(t *testing.T) {
+	// Outside a cluster, with no --kubeconfig, there is no configuration, even when KUBECONFIG is
+	// set: the default kubeconfig must never be used.
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(path, []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: test
+  cluster:
+    server: https://127.0.0.1:1
+contexts:
+- name: test
+  context:
+    cluster: test
+    user: test
+current-context: test
+users:
+- name: test
+  user: {}
+`), 0o600))
+	t.Setenv("KUBECONFIG", path)
+
+	_, err := kubeConfig("")
+	require.Error(t, err)
+
+	cfg, err := kubeConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, "https://127.0.0.1:1", cfg.Host)
+}
+
+func TestParseFlags_FirstAnalysis(t *testing.T) {
+	opts, err := parseFlags([]string{"--namespace=ns", "--advisor=a"})
+	require.NoError(t, err)
+	assert.Equal(t, 2*time.Minute, opts.firstAnalysis)
+
+	opts, err = parseFlags([]string{"--namespace=ns", "--advisor=a", "--first-analysis=0s"})
+	require.NoError(t, err)
+	assert.Zero(t, opts.firstAnalysis)
+
+	_, err = parseFlags([]string{"--namespace=ns", "--advisor=a", "--first-analysis=-1s"})
+	require.ErrorContains(t, err, "--first-analysis")
+}

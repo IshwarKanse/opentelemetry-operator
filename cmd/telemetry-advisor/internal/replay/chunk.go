@@ -34,11 +34,16 @@ type recordRef struct {
 // Records are packed by an estimate of their JSON size; the limit is enforced on the marshaled
 // document, and a document over the limit is split in two until it fits.
 func forEachChunk(logs plog.Logs, r protect.Rules, maxBytes int, fn func(chunk) bool) (int64, error) {
+	skipped, _, err := forEachChunkCounted(logs, r, maxBytes, fn)
+	return skipped, err
+}
+
+// forEachChunkCounted is forEachChunk that also returns the number of skipped records that r
+// protects.
+func forEachChunkCounted(logs plog.Logs, r protect.Rules, maxBytes int, fn func(chunk) bool) (skipped, skippedProtected int64, err error) {
 	c := &chunker{logs: logs, rules: r, maxBytes: maxBytes, fn: fn}
-	if err := c.run(); err != nil {
-		return c.skipped, err
-	}
-	return c.skipped, nil
+	err = c.run()
+	return c.skipped, c.skippedProtected, err
 }
 
 type chunker struct {
@@ -48,6 +53,8 @@ type chunker struct {
 	fn        func(chunk) bool
 	marshaler plog.JSONMarshaler
 	skipped   int64
+	// skippedProtected is the number of skipped records that the rules protect.
+	skippedProtected int64
 }
 
 // run packs the records into documents and flushes each. It stops early when fn returns false.
@@ -140,6 +147,7 @@ func (c *chunker) flush(refs []recordRef) (bool, error) {
 	if len(doc) > c.maxBytes {
 		if len(refs) == 1 {
 			c.skipped++
+			c.skippedProtected += int64(protected)
 			return true, nil
 		}
 		half := len(refs) / 2
