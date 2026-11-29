@@ -43,6 +43,8 @@ const (
 	describeTimeout = 30 * time.Second
 	// maxModelRegexRunes is the longest regex of a model's description that the advisor tries.
 	maxModelRegexRunes = 1000
+	// minCoveredWindow is the least time that the estimates take a sample to cover.
+	minCoveredWindow = time.Minute
 
 	// The resource attributes that name a finding's workload in its matchers.
 	containerAttribute = "k8s.container.name"
@@ -121,6 +123,10 @@ type analyzer struct {
 	publisher *publish.Publisher
 	logger    logr.Logger
 	newModel  func(spec *v1alpha1.AdvisorModel, apiKey string) (model.Client, error)
+	// now is the time of a pass, to compute how long its sample covers.
+	now func() time.Time
+	// runReplay replays a candidate policy: replay.Run.
+	runReplay func(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r protect.Rules) replay.Result
 
 	// replayMu runs one replay at a time: the engine runs one pass at a time, and a caller waits
 	// only a few seconds for its turn.
@@ -139,6 +145,8 @@ func newAnalyzer(c client.Client, store *intake.Store, opts options, logger logr
 		publisher:     publish.New(c, logger.WithName("publish")),
 		logger:        logger.WithName("analysis"),
 		newModel:      model.New,
+		now:           time.Now,
+		runReplay:     replay.Run,
 		noModelLogged: map[string]bool{},
 	}
 }
@@ -172,8 +180,14 @@ func (a *analyzer) pass(ctx context.Context) {
 
 // passStats are the counts of a collector's analysis, for its log line.
 type passStats struct {
-	findings, accepted, rejected, noCandidate, modelCalls int
-	skipped                                               int64
+	findings, accepted, rejected, engineErrors, noCandidate, modelCalls int
+	skipped                                                             int64
+}
+
+// coveredWindow returns how long a sample that started elapsed ago covers, for the estimates:
+// elapsed, at least minCoveredWindow and at most the advisor's window.
+func coveredWindow(elapsed, window time.Duration) time.Duration {
+	return min(max(elapsed, minCoveredWindow), window)
 }
 
 // analyzeCollector analyzes the sample of one collector and publishes its recommendations.
@@ -187,7 +201,7 @@ func (a *analyzer) analyzeCollector(ctx context.Context, adv v1alpha1.TelemetryA
 	sample := a.store.Snapshot(collector)
 	scale := publish.Scale{
 		SamplePercent: adv.Spec.Sampling.EffectivePercent(),
-		Window:        adv.Spec.Sampling.EffectiveWindow(),
+		Window:        coveredWindow(a.now().Sub(sample.Since), adv.Spec.Sampling.EffectiveWindow()),
 	}
 	var findings []analyze.Finding
 	for _, signal := range telemetrypolicy.AdvisorSignals(adv) {
@@ -205,7 +219,7 @@ func (a *analyzer) analyzeCollector(ctx context.Context, adv v1alpha1.TelemetryA
 	})
 
 	stats := passStats{findings: len(findings)}
-	items := a.candidates(ctx, adv, rules, collector, sample, findings, &stats, log)
+	items, failed := a.candidates(ctx, adv, rules, collector, sample, findings, &stats, log)
 	existing, err := publish.Existing(ctx, a.client, adv, collector)
 	if err != nil {
 		return err
@@ -214,21 +228,24 @@ func (a *analyzer) analyzeCollector(ctx context.Context, adv v1alpha1.TelemetryA
 	log.Info("analyzed the sampled telemetry",
 		"logRecords", scale.LogRecords,
 		"spans", scale.Spans,
+		"covered", scale.Window.String(),
 		"findings", stats.findings,
 		"accepted", stats.accepted,
 		"rejected", stats.rejected,
+		"engineErrors", stats.engineErrors,
 		"noCandidate", stats.noCandidate,
 		"skipped", stats.skipped,
 		"modelCalls", stats.modelCalls,
 	)
-	return a.publisher.Sync(ctx, adv, collector, items, scale)
+	// The items whose replay failed in the engine are never published; Sync leaves their
+	// recommendations untouched rather than making them stale.
+	return a.publisher.Sync(ctx, adv, collector, append(items, failed...), scale)
 }
 
 // candidates builds and replays the policy of each finding, largest first, until
-// publish.MaxRecommendations are publishable, and returns those. It leaves out the findings that
-// adv ignores.
-func (a *analyzer) candidates(ctx context.Context, adv v1alpha1.TelemetryAdvisor, rules protect.Rules, collector string, sample intake.Sample, findings []analyze.Finding, stats *passStats, log logr.Logger) []publish.Item {
-	var items []publish.Item
+// publish.MaxRecommendations are publishable, and returns those, and the items whose replay
+// failed in the engine. It leaves out the findings that adv ignores.
+func (a *analyzer) candidates(ctx context.Context, adv v1alpha1.TelemetryAdvisor, rules protect.Rules, collector string, sample intake.Sample, findings []analyze.Finding, stats *passStats, log logr.Logger) (items, failed []publish.Item) {
 	for _, f := range findings {
 		if len(items) == publish.MaxRecommendations || ctx.Err() != nil {
 			break
@@ -249,6 +266,12 @@ func (a *analyzer) candidates(ctx context.Context, adv v1alpha1.TelemetryAdvisor
 		}
 		res := a.replay(ctx, policy, sample, rules)
 		stats.skipped += res.Skipped
+		if res.Reason == replay.ReasonEngineError {
+			stats.engineErrors++
+			log.Info("the replay of a candidate failed in the engine", "fingerprint", f.Fingerprint, "message", res.Message)
+			failed = append(failed, publish.Item{Finding: f, Policy: policy, Replay: res})
+			continue
+		}
 		if !publish.Publishable(res) {
 			stats.rejected++
 			log.V(1).Info("the replay rejected a candidate", "fingerprint", f.Fingerprint, "reason", publish.RejectReason(res), "message", res.Message,
@@ -260,7 +283,7 @@ func (a *analyzer) candidates(ctx context.Context, adv v1alpha1.TelemetryAdvisor
 		log.V(1).Info("the replay accepted a candidate", "fingerprint", f.Fingerprint, "recordsIn", res.RecordsIn, "dropped", res.Dropped, "skipped", res.Skipped)
 		items = append(items, publish.Item{Finding: f, Policy: policy, Replay: res})
 	}
-	return items
+	return items, failed
 }
 
 // policyOfSignal reports whether policy targets signal, so that a trace finding never becomes a
@@ -280,7 +303,7 @@ func policyOfSignal(policy v1alpha1.TelemetryPolicy, signal string) bool {
 func (a *analyzer) replay(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r protect.Rules) replay.Result {
 	a.replayMu.Lock()
 	defer a.replayMu.Unlock()
-	return replay.Run(ctx, p, s, r)
+	return a.runReplay(ctx, p, s, r)
 }
 
 // describe sets the description of each item, and returns the number of model calls it made. An

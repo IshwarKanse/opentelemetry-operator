@@ -50,6 +50,10 @@ const (
 	// StalePassesToDelete is the number of consecutive passes without its finding after which a
 	// recommendation is deleted.
 	StalePassesToDelete = 2
+	// MinStaleCoverage is how long a pass's sample must cover, or the whole window when that is
+	// shorter, for the pass to make a recommendation stale: a shorter sample may simply not hold
+	// its finding yet, as after the advisor restarts.
+	MinStaleCoverage = 15 * time.Minute
 	// ReasonProtectedSkipped is the reason a replay that left protected records out is not
 	// published: the replay cannot prove that the policy keeps them.
 	ReasonProtectedSkipped = "ProtectedSkipped"
@@ -82,7 +86,8 @@ type Item struct {
 type Scale struct {
 	// SamplePercent is the percent of the telemetry that the collectors' tap samples.
 	SamplePercent int32
-	// Window is the time that the sample covers.
+	// Window is the time that the sample covers: at most the advisor's window, less until the
+	// advisor has received for that long. The estimates scale by it.
 	Window time.Duration
 	// LogRecords and Spans are the numbers of log records and spans of the collector that the
 	// pass analyzed.
@@ -151,7 +156,9 @@ func Sync(ctx context.Context, c client.Client, adv v1alpha1.TelemetryAdvisor, c
 //     recommendation returns to Proposed.
 //   - A recommendation whose finding is not published in this pass becomes Stale, unless it is
 //     Applied or was Applied until this pass, and is deleted after StalePassesToDelete
-//     consecutive such passes.
+//     consecutive such passes. A pass whose sample covers less than MinStaleCoverage (or the
+//     advisor's window, when shorter) makes nothing stale, and neither does an item whose replay
+//     ended in replay.ReasonEngineError for its own recommendation: those are left untouched.
 //   - It updates the findings, recordsSampled and lastAnalysis of the collector's entry in the
 //     advisor's status.collectors, when there is one.
 //
@@ -181,6 +188,18 @@ func (p *Publisher) Sync(ctx context.Context, adv v1alpha1.TelemetryAdvisor, col
 	exists := map[string]bool{}
 	for name := range byName {
 		exists[name] = true
+	}
+	// held are the recommendations that this pass must not make stale: those of the findings
+	// whose replay failed in the engine, or all of them when the sample is too short.
+	short := scale.window() < min(MinStaleCoverage, adv.Spec.Sampling.EffectiveWindow())
+	held := map[string]bool{}
+	for _, item := range items {
+		if item.Replay.Reason == replay.ReasonEngineError {
+			held[Name(collector, item.Finding.Fingerprint)] = true
+		}
+	}
+	if short {
+		log.V(1).Info("the sample is too short to make recommendations stale", "covered", scale.window().String())
 	}
 	published := map[string]bool{}
 	for _, item := range Select(adv, items) {
@@ -214,7 +233,7 @@ func (p *Publisher) Sync(ctx context.Context, adv v1alpha1.TelemetryAdvisor, col
 		if published[name] {
 			continue
 		}
-		deleted, err := p.unpublished(ctx, byName[name], links[name], m, log)
+		deleted, err := p.unpublished(ctx, byName[name], links[name], short || held[name], m, log)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("update recommendation %s: %w", name, err))
 		}
@@ -413,7 +432,7 @@ func evidence(adv v1alpha1.TelemetryAdvisor, f analyze.Finding, scale Scale) v1a
 		SharePercent:           int32(min(max(f.SharePercent, 0), 100)),
 		EstimatedBytesPerMonth: estimate(f.Bytes, percent, window),
 		RecordsSampled:         scale.records(f.Signal),
-		Window:                 window.String(),
+		Window:                 displayWindow(window),
 		SamplePercent:          percent,
 	}
 	if include := adv.Spec.Evidence.IncludeSamples; include == nil || *include {
@@ -425,6 +444,15 @@ func evidence(adv v1alpha1.TelemetryAdvisor, f analyze.Finding, scale Scale) v1a
 		}
 	}
 	return ev
+}
+
+// displayWindow returns window rounded to the minute as a Go duration string, or window itself
+// when it is shorter than half a minute.
+func displayWindow(window time.Duration) string {
+	if rounded := window.Round(time.Minute); rounded > 0 {
+		return rounded.String()
+	}
+	return window.String()
 }
 
 // estimate returns bytes × (100 / percent) × (month / window), rounded, at most math.MaxInt64.
@@ -540,8 +568,9 @@ func (p *Publisher) write(ctx context.Context, adv v1alpha1.TelemetryAdvisor, co
 //   - Applied until this pass, its policy is gone: it returns to Proposed. Its records were
 //     dropped before the tap, so this pass does not count as one without its finding;
 //   - otherwise it becomes Stale, and is deleted at the StalePassesToDelete-th consecutive pass
-//     without its finding.
-func (p *Publisher) unpublished(ctx context.Context, rec v1alpha1.TelemetryRecommendation, appliedBy string, m *measurer, log logr.Logger) (bool, error) {
+//     without its finding; unless hold, when the pass cannot tell that its finding is gone: then
+//     it is left untouched.
+func (p *Publisher) unpublished(ctx context.Context, rec v1alpha1.TelemetryRecommendation, appliedBy string, hold bool, m *measurer, log logr.Logger) (bool, error) {
 	if appliedBy != "" || rec.Status.State == v1alpha1.RecommendationStateApplied {
 		if _, ok := rec.Annotations[AnnotationStalePasses]; ok {
 			err := p.update(ctx, rec.Namespace, rec.Name, func(r *v1alpha1.TelemetryRecommendation) {
@@ -556,6 +585,10 @@ func (p *Publisher) unpublished(ctx context.Context, rec v1alpha1.TelemetryRecom
 		})
 	}
 
+	if hold {
+		log.V(1).Info("not making a recommendation stale in this pass", "recommendation", rec.Name, "fingerprint", rec.Spec.Fingerprint)
+		return false, nil
+	}
 	passes := stalePasses(rec) + 1
 	if passes >= StalePassesToDelete {
 		log.Info("deleting a stale recommendation", "recommendation", rec.Name, "fingerprint", rec.Spec.Fingerprint, "stalePasses", passes)

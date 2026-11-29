@@ -225,7 +225,7 @@ func TestPass_PublishesRuleBasedRecommendations(t *testing.T) {
 	assert.NotContains(t, rec.Annotations, v1alpha1.AdvisorAnnotationDescribedFingerprint)
 	assert.Equal(t, int64(600), rec.Spec.Replay.RecordsDropped)
 	assert.Equal(t, int64(1000), rec.Spec.Evidence.RecordsSampled)
-	assert.Equal(t, "6h0m0s", rec.Spec.Evidence.Window)
+	assert.Equal(t, "1m0s", rec.Spec.Evidence.Window, "a sample received just now covers the minimum (R58)")
 	assert.Equal(t, testCollector+"-"+rec.Spec.Fingerprint, rec.Name)
 
 	var adv v1alpha1.TelemetryAdvisor
@@ -641,4 +641,117 @@ func TestParseFlags_FirstAnalysis(t *testing.T) {
 
 	_, err = parseFlags([]string{"--namespace=ns", "--advisor=a", "--first-analysis=-1s"})
 	require.ErrorContains(t, err, "--first-analysis")
+}
+
+// later returns a clock that runs d ahead, so that a sample received now covers d.
+func later(d time.Duration) func() time.Time {
+	return func() time.Time { return time.Now().Add(d) }
+}
+
+func probeFindingBytes(t *testing.T) int64 {
+	t.Helper()
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{})
+	require.NoError(t, err)
+	for _, f := range analyze.Logs(readProbeLogs(t), rules) {
+		if f.Kind == analyze.KindProbe {
+			return f.Bytes
+		}
+	}
+	require.FailNow(t, "no probe finding")
+	return 0
+}
+
+func TestPass_EstimateScalesByCoveredWindow(t *testing.T) {
+	bytes := probeFindingBytes(t)
+	for _, tt := range []struct {
+		name   string
+		clock  func() time.Time
+		window string
+		factor int64
+	}{
+		// The sample covers the whole 6h window: the brief's 1% over 6h is ×100×120.
+		{name: "full window", clock: later(6*time.Hour + 30*time.Minute), window: "6h0m0s", factor: 100 * 120},
+		// The sample was just received: it covers the minimum, 1m.
+		{name: "just started", clock: time.Now, window: "1m0s", factor: 100 * 30 * 24 * 60},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newFakeClient(t, nil, testAdvisorObject(nil))
+			a, _ := newTestAnalyzer(t, c, probeStore(t))
+			a.now = tt.clock
+
+			a.pass(context.Background())
+
+			ev := probeRecommendation(t, c).Spec.Evidence
+			assert.Equal(t, tt.window, ev.Window)
+			assert.Equal(t, bytes*tt.factor, ev.EstimatedBytesPerMonth)
+		})
+	}
+}
+
+func TestPass_ShortPassDoesNotStale(t *testing.T) {
+	c := newFakeClient(t, nil, testAdvisorObject(nil))
+	a, _ := newTestAnalyzer(t, c, probeStore(t))
+	a.now = later(6 * time.Hour)
+	a.pass(context.Background())
+	published := recommendations(t, c)
+	require.NotEmpty(t, published)
+
+	// The collector now sends only spans: its log findings are gone, but the sample of this
+	// pass was just received.
+	store := intake.NewStore(time.Hour)
+	store.AddTraces(testCollector, probeAndOrderTraces(300, 20))
+	a.store = store
+	a.now = time.Now
+	a.pass(context.Background())
+
+	for _, rec := range recommendations(t, c) {
+		if rec.Spec.Signal != analyze.SignalLogs {
+			continue
+		}
+		assert.Equal(t, v1alpha1.RecommendationStateProposed, rec.Status.State, rec.Name)
+		assert.NotContains(t, rec.Annotations, publish.AnnotationStalePasses, rec.Name)
+	}
+
+	// Once the sample covers 15m, they go stale.
+	a.now = later(15 * time.Minute)
+	a.pass(context.Background())
+	for _, rec := range recommendations(t, c) {
+		if rec.Spec.Signal == analyze.SignalLogs {
+			assert.Equal(t, v1alpha1.RecommendationStateStale, rec.Status.State, rec.Name)
+		}
+	}
+}
+
+func TestPass_EngineErrorDoesNotStale(t *testing.T) {
+	c := newFakeClient(t, nil, testAdvisorObject(nil))
+	a, logs := newTestAnalyzer(t, c, probeStore(t))
+	a.now = later(6 * time.Hour)
+	a.pass(context.Background())
+	before := map[string]string{}
+	for _, rec := range recommendations(t, c) {
+		before[rec.Name] = rec.ResourceVersion
+	}
+	require.NotEmpty(t, before)
+
+	// Every replay of the next passes fails in the engine.
+	a.runReplay = func(context.Context, v1alpha1.TelemetryPolicy, intake.Sample, protect.Rules) replay.Result {
+		return replay.Result{Reason: replay.ReasonEngineError, Message: "engine busy", EngineVersion: "0.166.0"}
+	}
+	a.pass(context.Background())
+	a.pass(context.Background())
+
+	after := recommendations(t, c)
+	require.Len(t, after, len(before), "none deleted")
+	for _, rec := range after {
+		assert.Equal(t, before[rec.Name], rec.ResourceVersion, "%s left untouched", rec.Name)
+		assert.Equal(t, v1alpha1.RecommendationStateProposed, rec.Status.State)
+	}
+	assert.Contains(t, logs.String(), fmt.Sprintf(`"engineErrors":%d`, len(before)))
+}
+
+func TestCoveredWindow(t *testing.T) {
+	assert.Equal(t, time.Minute, coveredWindow(0, 6*time.Hour))
+	assert.Equal(t, time.Minute, coveredWindow(-time.Hour, 6*time.Hour))
+	assert.Equal(t, 90*time.Minute, coveredWindow(90*time.Minute, 6*time.Hour))
+	assert.Equal(t, 6*time.Hour, coveredWindow(7*time.Hour, 6*time.Hour))
 }
