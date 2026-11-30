@@ -213,7 +213,7 @@ func (r *OpenTelemetryCollectorReconciler) GetParams(ctx context.Context, instan
 	// reconcile rather than silently removing the tap. An operator that does not run the
 	// TelemetryAdvisor controller creates no advisor Service, so it loads no advisor and taps no
 	// collector.
-	if advisorsEnabled, _ := TelemetryAdvisorControllerEnabled(r.config); advisorsEnabled && instance.DeletionTimestamp == nil {
+	if r.advisorsEnabled() && instance.DeletionTimestamp == nil {
 		advisors := &v1alpha1.TelemetryAdvisorList{}
 		if err := r.List(ctx, advisors, client.InNamespace(instance.Namespace)); err != nil {
 			return p, fmt.Errorf("failed to list telemetry advisors: %w", err)
@@ -417,8 +417,9 @@ func (r *OpenTelemetryCollectorReconciler) SetupWithManager(mgr ctrl.Manager) er
 
 	// A collector's configuration includes the tap of the telemetry advisor that selects it. For
 	// the same reason as policies, an advisor that is created, deleted or whose spec changes
-	// requeues every collector in its namespace. Its status writes do not.
-	if featuregate.EnableTelemetryAdvisor.IsEnabled() {
+	// requeues every collector in its namespace. Its status writes do not. Without the
+	// TelemetryAdvisor controller no collector is tapped, so advisors are not watched.
+	if r.advisorsEnabled() {
 		ctrlBuilder.Watches(
 			&v1alpha1.TelemetryAdvisor{},
 			handler.EnqueueRequestsFromMapFunc(r.collectorsInNamespace),
@@ -427,6 +428,14 @@ func (r *OpenTelemetryCollectorReconciler) SetupWithManager(mgr ctrl.Manager) er
 	}
 
 	return ctrlBuilder.Complete(r)
+}
+
+// advisorsEnabled reports whether the operator runs the TelemetryAdvisor controller
+// (TelemetryAdvisorControllerEnabled). Only then does the collector controller watch advisors and
+// tap the collectors they select.
+func (r *OpenTelemetryCollectorReconciler) advisorsEnabled() bool {
+	enabled, _ := TelemetryAdvisorControllerEnabled(r.config)
+	return enabled
 }
 
 // telemetryAdvisorWatchPredicate filters the TelemetryAdvisor events that requeue collectors. The

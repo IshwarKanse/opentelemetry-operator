@@ -183,6 +183,30 @@ func TestCollectorsInNamespace_TelemetryAdvisor(t *testing.T) {
 	}, requests)
 }
 
+// TestAdvisorsEnabled covers the predicate on which the collector controller watches advisors and
+// taps collectors: the gate alone is not enough.
+func TestAdvisorsEnabled(t *testing.T) {
+	reconciler := func(rbacAvailability rbac.Availability) *OpenTelemetryCollectorReconciler {
+		cfg := config.New()
+		cfg.CollectorAvailability = autodetectcollector.Available
+		cfg.Internal.CreateNamespacedRBACPermissions = rbacAvailability
+		return &OpenTelemetryCollectorReconciler{log: logr.Discard(), config: cfg}
+	}
+
+	t.Run("gate disabled", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, false)
+		assert.False(t, reconciler(rbac.Available).advisorsEnabled())
+	})
+	t.Run("gate enabled, but the operator cannot manage Roles", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		assert.False(t, reconciler(rbac.NotAvailable).advisorsEnabled())
+	})
+	t.Run("gate enabled and the operator runs the advisor controller", func(t *testing.T) {
+		setTelemetryAdvisorGate(t, true)
+		assert.True(t, reconciler(rbac.Available).advisorsEnabled())
+	})
+}
+
 func TestTelemetryAdvisorWatchPredicate(t *testing.T) {
 	advisor := func(generation int64, collectors int) *v1alpha1.TelemetryAdvisor {
 		a := &v1alpha1.TelemetryAdvisor{ObjectMeta: metav1.ObjectMeta{
