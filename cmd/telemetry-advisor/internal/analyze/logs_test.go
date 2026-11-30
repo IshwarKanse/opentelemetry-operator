@@ -540,19 +540,19 @@ func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
 		)
 	}
 	victims := []rec{
-		// H1: the no-text finding's template at ERROR.
+		// The no-text finding's template at ERROR.
 		{namespace: "shop", container: "api", sevText: "ERROR", sevNum: plog.SeverityNumberError, body: "connection to db-7 closed unexpectedly"},
-		// H2: the text finding's template without severity, protected by a body pattern.
+		// The text finding's template without severity, protected by a body pattern.
 		{namespace: "shop", container: "api", body: "processing request 99 failed: timeout"},
-		// H3: the no-namespace finding's template in a protected namespace.
+		// The no-namespace finding's template in a protected namespace.
 		{namespace: "payments", container: "ledger", sevText: "INFO", sevNum: plog.SeverityNumberInfo, body: "tick 5"},
-		// H4: java.util.logging's SEVERE, and zap's DPANIC with no severity number.
+		// java.util.logging's SEVERE, and zap's DPANIC with no severity number.
 		{namespace: "shop", container: "api", sevText: "SEVERE", sevNum: plog.SeverityNumberError, body: "processing request 42 handled with exception"},
 		{namespace: "shop", container: "api", sevText: "DPANIC", body: "processing request 43"},
 		// A Warning text. (A record protected only by its severity number, without text, is the
 		// accepted exception: no matcher selects on the number, so it is left out here.)
 		{namespace: "shop", container: "api", sevText: "Warning", body: "processing request 44"},
-		// H5: severity texts that name no known level, with a high number (klog's E and W).
+		// Severity texts that name no known level, with a high number (klog's E and W).
 		{namespace: "shop", container: "api", sevText: "E", sevNum: plog.SeverityNumberError, body: "processing request 45"},
 		{namespace: "shop", container: "api", sevText: "W", sevNum: plog.SeverityNumberWarn, body: "processing request 46"},
 		// A protected log type, on the resource and on the record.
