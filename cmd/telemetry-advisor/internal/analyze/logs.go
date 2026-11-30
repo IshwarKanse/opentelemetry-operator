@@ -417,8 +417,8 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 			// Checked as the body regex is, in the form the operator renders it, which compiles it
 			// too: a text that is not valid UTF-8 makes a pattern that does not compile.
 			allowlist := severityAllowlist(c.severityTexts)
-			re, err := regexp.Compile("(?i)" + allowlist)
-			if err != nil || !matchesAll(re, c.severityTexts) {
+			allowRe, allowErr := regexp.Compile("(?i)" + allowlist)
+			if allowErr != nil || !matchesAll(allowRe, c.severityTexts) {
 				logger.V(1).Info("skipped a log pattern whose severity allowlist does not match all its severity texts", "namespace", g.namespace, "container", g.container, "template", template, "regex", allowlist)
 				continue
 			}

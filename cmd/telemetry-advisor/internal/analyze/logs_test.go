@@ -476,26 +476,42 @@ func TestLogs_SeverityAllowlistIsCapped(t *testing.T) {
 	t.Run("above the cap only once layouts merge", func(t *testing.T) {
 		// "user 12 logged in" and "user bob logged in" are two clusters of one template. Each has
 		// fewer texts than the cap; the finding of their template would have more.
-		var merged []rec
-		for i := range 20 {
-			merged = append(merged,
-				rec{namespace: "shop", container: "api", sevText: fmt.Sprintf("N%02d", i), body: fmt.Sprintf("user %d logged in", 1000+i)},
-				rec{namespace: "shop", container: "api", sevText: fmt.Sprintf("W%02d", i), body: fmt.Sprintf("user %s logged in", []string{"bob", "alice", "carol", "dave"}[i%4])},
-			)
+		merged := func(n int) []rec {
+			var out []rec
+			for i := range n {
+				out = append(out,
+					rec{namespace: "shop", container: "api", sevText: fmt.Sprintf("N%02d", i), body: fmt.Sprintf("user %d logged in", 1000+i)},
+					rec{namespace: "shop", container: "api", sevText: fmt.Sprintf("W%02d", i), body: fmt.Sprintf("user %s logged in", []string{"bob", "alice", "carol", "dave"}[i%4])},
+				)
+			}
+			return out
 		}
 
-		assert.Empty(t, Logs(buildLogs(merged...), defaultRules(t)))
+		assert.Empty(t, Logs(buildLogs(merged(20)...), defaultRules(t)))
+
+		// The control: with 16 texts in each layout, the merged finding holds the cap exactly.
+		findings := Logs(buildLogs(merged(16)...), defaultRules(t))
+		require.Len(t, findings, 1)
+		assert.Equal(t, `^user \S* logged in\s*$`, bodyRegexOf(findings[0]))
+		assert.Equal(t, maxSeverityTexts, strings.Count(*findings[0].Match[2].Regex, "|")+1)
 	})
 }
 
 func TestLogs_SeverityAllowlistMustCompile(t *testing.T) {
 	// A severity text that is not valid UTF-8 makes an allowlist that does not compile, which
 	// the operator would reject: the pattern makes no finding, as when its body regex fails.
-	records := repeat(20, func(i int) rec {
-		return rec{namespace: "shop", container: "api", sevText: "INFO\xff", body: fmt.Sprintf("processed order %d", 1000+i)}
-	})
+	records := func(sevText string) []rec {
+		return repeat(20, func(i int) rec {
+			return rec{namespace: "shop", container: "api", sevText: sevText, body: fmt.Sprintf("processed order %d", 1000+i)}
+		})
+	}
 
-	assert.Empty(t, Logs(buildLogs(records...), defaultRules(t)))
+	assert.Empty(t, Logs(buildLogs(records("INFO\xff")...), defaultRules(t)))
+
+	// The control: the same records with a valid severity text make a finding.
+	findings := Logs(buildLogs(records("INFO")...), defaultRules(t))
+	require.Len(t, findings, 1)
+	assert.Equal(t, "^(INFO)$", *findings[0].Match[2].Regex)
 }
 
 // TestLogs_MatchAndExclusionsNeverSelectProtected checks the safety property of a finding: its
