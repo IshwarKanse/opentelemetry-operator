@@ -14,6 +14,8 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
+	autodetectcollector "github.com/open-telemetry/opentelemetry-operator/internal/autodetect/collector"
+	"github.com/open-telemetry/opentelemetry-operator/internal/autodetect/rbac"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/manifestutils"
 	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
@@ -43,6 +45,14 @@ func testAdvisor() *v1alpha1.TelemetryAdvisor {
 	}
 }
 
+// withAdvisorController returns params with the operator able to run the TelemetryAdvisor
+// controller: the collector CRDs are available and it can manage Roles and RoleBindings.
+func withAdvisorController(params manifests.Params) manifests.Params {
+	params.Config.CollectorAvailability = autodetectcollector.Available
+	params.Config.Internal.CreateNamespacedRBACPermissions = rbac.Available
+	return params
+}
+
 // configMapVolumeName returns the name of the ConfigMap that the collector's config volume mounts.
 func configMapVolumeName(t *testing.T, params manifests.Params) string {
 	t.Helper()
@@ -61,12 +71,12 @@ func configMapVolumeName(t *testing.T, params manifests.Params) string {
 func TestEffectiveConfig_TapAfterPolicy(t *testing.T) {
 	setTelemetryPolicyGate(t, true)
 	setTelemetryAdvisorGate(t, true)
-	params := logsPipelineParams(t)
+	params := withAdvisorController(logsPipelineParams(t))
 	params.TelemetryPolicies = []v1alpha1.TelemetryPolicy{dropLogsPolicyFor("drop-debug", "^DEBUG")}
 	params.TelemetryAdvisor = testAdvisor()
 	specHash, err := manifestutils.GetConfigMapSHA(params.OtelCol.Spec.Config)
 	require.NoError(t, err)
-	policyOnly := logsPipelineParams(t)
+	policyOnly := withAdvisorController(logsPipelineParams(t))
 	policyOnly.TelemetryPolicies = params.TelemetryPolicies
 	withoutTap, err := ConfigMap(policyOnly)
 	require.NoError(t, err)
@@ -111,7 +121,7 @@ func TestEffectiveConfig_TapAfterPolicy(t *testing.T) {
 
 func TestEffectiveConfig_DefaultSamplingPercent(t *testing.T) {
 	setTelemetryAdvisorGate(t, true)
-	params := logsPipelineParams(t)
+	params := withAdvisorController(logsPipelineParams(t))
 	params.TelemetryAdvisor = testAdvisor()
 	params.TelemetryAdvisor.Spec.Sampling.Percent = 0
 
@@ -126,7 +136,7 @@ func TestEffectiveConfig_DefaultSamplingPercent(t *testing.T) {
 func TestEffectiveConfig_NoTapForSidecar(t *testing.T) {
 	setTelemetryAdvisorGate(t, true)
 	sidecarParams := func(t *testing.T) manifests.Params {
-		params := logsPipelineParams(t)
+		params := withAdvisorController(logsPipelineParams(t))
 		params.OtelCol.Spec.Mode = v1beta1.ModeSidecar
 		return params
 	}
@@ -165,7 +175,7 @@ func TestConfigMap_NoTapWithoutAdvisor(t *testing.T) {
 	t.Run("gate enabled without an advisor", func(t *testing.T) {
 		setTelemetryAdvisorGate(t, true)
 
-		actual, err := ConfigMap(logsPipelineParams(t))
+		actual, err := ConfigMap(withAdvisorController(logsPipelineParams(t)))
 
 		require.NoError(t, err)
 		assert.Equal(t, baseline, actual)
@@ -173,7 +183,7 @@ func TestConfigMap_NoTapWithoutAdvisor(t *testing.T) {
 
 	t.Run("gate enabled with an advisor and no logs or traces pipeline", func(t *testing.T) {
 		setTelemetryAdvisorGate(t, true)
-		params := logsPipelineParams(t)
+		params := withAdvisorController(logsPipelineParams(t))
 		params.TelemetryAdvisor = testAdvisor()
 		params.TelemetryAdvisor.Spec.Signals = []string{"traces"}
 
@@ -181,5 +191,51 @@ func TestConfigMap_NoTapWithoutAdvisor(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, baseline, actual)
+	})
+}
+
+// TestConfigMap_NoTapWithoutAdvisorController checks that the operator taps a collector only when
+// it runs the TelemetryAdvisor controller, which creates the Service the tap sends to (R47).
+func TestConfigMap_NoTapWithoutAdvisorController(t *testing.T) {
+	setTelemetryAdvisorGate(t, true)
+	baseline, err := ConfigMap(logsPipelineParams(t))
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name   string
+		modify func(*manifests.Params)
+	}{
+		{"the operator cannot manage Roles", func(p *manifests.Params) {
+			p.Config.Internal.CreateNamespacedRBACPermissions = rbac.NotAvailable
+		}},
+		{"no collector CRDs", func(p *manifests.Params) {
+			p.Config.CollectorAvailability = autodetectcollector.NotAvailable
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := withAdvisorController(logsPipelineParams(t))
+			params.TelemetryAdvisor = testAdvisor()
+			tc.modify(&params)
+
+			cfg, _, err := EffectiveConfig(params)
+
+			require.NoError(t, err)
+			assert.NotContains(t, cfg.Service.Pipelines, "logs/telemetryadvisor")
+			assert.NotContains(t, cfg.Exporters.Object, "otlp/telemetryadvisor")
+			actual, err := ConfigMap(params)
+			require.NoError(t, err)
+			assert.Equal(t, baseline, actual)
+			assert.Equal(t, baseline.Name, configMapVolumeName(t, params))
+		})
+	}
+
+	t.Run("the operator runs the controller", func(t *testing.T) {
+		params := withAdvisorController(logsPipelineParams(t))
+		params.TelemetryAdvisor = testAdvisor()
+
+		cfg, _, err := EffectiveConfig(params)
+
+		require.NoError(t, err)
+		assert.Contains(t, cfg.Service.Pipelines, "logs/telemetryadvisor")
 	})
 }

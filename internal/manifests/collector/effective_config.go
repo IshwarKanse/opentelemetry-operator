@@ -8,6 +8,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
 	"github.com/open-telemetry/opentelemetry-operator/internal/components"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/telemetryadvisor"
 	"github.com/open-telemetry/opentelemetry-operator/internal/otelconfig"
 	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
 	"github.com/open-telemetry/opentelemetry-operator/pkg/featuregate"
@@ -16,12 +17,12 @@ import (
 // EffectiveConfig returns the configuration the operator gives the collector of params: a copy of
 // its spec.config with the operand TLS defaults applied, when a TLS profile is configured; when
 // the operator.telemetrypolicy feature gate is enabled, the processors of the telemetry policies
-// that select the collector; and, when the operator.telemetryadvisor feature gate is enabled and
-// params.TelemetryAdvisor is set, the tap that sends a sample of the collector's logs and traces
-// to that advisor. The tap is added after the policy processors, so the advisor sees what the
-// policies let through. The outcomes report what happened to each selected policy.
-// A sidecar collector gets no policy processors and no tap: every selected policy is reported
-// unsupported.
+// that select the collector; and, when the operator runs the TelemetryAdvisor controller
+// (telemetryadvisor.Enabled) and params.TelemetryAdvisor is set, the tap that sends a sample of
+// the collector's logs and traces to that advisor. The tap is added after the policy processors,
+// so the advisor sees what the policies let through. The outcomes report what happened to each
+// selected policy. A sidecar collector gets no policy processors and no tap: every selected
+// policy is reported unsupported.
 //
 // It is the one place the operator changes a collector's configuration. The ConfigMap and the
 // volume that mounts it both use it, so that their ConfigMap names agree. params.OtelCol is not
@@ -49,8 +50,9 @@ func EffectiveConfig(params manifests.Params) (v1beta1.Config, []telemetrypolicy
 		}
 	}
 
-	if advisor := params.TelemetryAdvisor; advisor != nil && featuregate.EnableTelemetryAdvisor.IsEnabled() &&
-		params.OtelCol.Spec.Mode != v1beta1.ModeSidecar {
+	// Without the TelemetryAdvisor controller, no advisor Service exists for the tap to send to.
+	advisorsEnabled, _ := telemetryadvisor.Enabled(params.Config)
+	if advisor := params.TelemetryAdvisor; advisor != nil && advisorsEnabled && params.OtelCol.Spec.Mode != v1beta1.ModeSidecar {
 		if signals := telemetrypolicy.AdvisorSignals(*advisor); len(signals) > 0 {
 			telemetrypolicy.ApplyTap(cfg, params.OtelCol.Name, advisor.Spec.Sampling.EffectivePercent(),
 				telemetrypolicy.AdvisorEndpoint(*advisor), signals...)

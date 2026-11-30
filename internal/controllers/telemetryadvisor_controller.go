@@ -30,14 +30,11 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
-	autodetectcollector "github.com/open-telemetry/opentelemetry-operator/internal/autodetect/collector"
-	"github.com/open-telemetry/opentelemetry-operator/internal/autodetect/rbac"
 	"github.com/open-telemetry/opentelemetry-operator/internal/config"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
 	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/telemetryadvisor"
 	"github.com/open-telemetry/opentelemetry-operator/internal/naming"
 	"github.com/open-telemetry/opentelemetry-operator/internal/telemetrypolicy"
-	"github.com/open-telemetry/opentelemetry-operator/pkg/featuregate"
 )
 
 const telemetryAdvisorOwnerKind = "TelemetryAdvisor"
@@ -69,22 +66,11 @@ const (
 )
 
 // TelemetryAdvisorControllerEnabled reports whether the operator, configured with cfg, starts the
-// TelemetryAdvisor controller, and the reason to log. The controller needs the
-// operator.telemetryadvisor feature gate, the OpenTelemetryCollector CRDs, which it watches, and
-// permission to manage Roles and RoleBindings: it owns the advisor's Role and RoleBinding, and
-// without list and watch on them its informers never sync, so the manager, and with it the
-// operator, would exit.
+// TelemetryAdvisor controller, and the reason to log. It is telemetryadvisor.Enabled, which also
+// decides whether the collector controller taps collectors, so that the operator never taps a
+// collector toward an advisor whose workload it does not create.
 func TelemetryAdvisorControllerEnabled(cfg config.Config) (enabled bool, reason string) {
-	switch {
-	case !featuregate.EnableTelemetryAdvisor.IsEnabled():
-		return false, "TelemetryAdvisor feature is disabled"
-	case cfg.CollectorAvailability != autodetectcollector.Available:
-		return false, "TelemetryAdvisor feature is enabled, but the OpenTelemetryCollector CRDs are not available; not starting the TelemetryAdvisor controller"
-	case cfg.Internal.CreateNamespacedRBACPermissions != rbac.Available:
-		return false, "TelemetryAdvisor feature is enabled, but the operator cannot manage Roles and RoleBindings; not starting the TelemetryAdvisor controller"
-	default:
-		return true, "TelemetryAdvisor feature is enabled"
-	}
+	return telemetryadvisor.Enabled(cfg)
 }
 
 // TelemetryAdvisorReconciler runs the workload of each TelemetryAdvisor and keeps the membership

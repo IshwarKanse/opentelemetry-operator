@@ -21,6 +21,9 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
+	autodetectcollector "github.com/open-telemetry/opentelemetry-operator/internal/autodetect/collector"
+	"github.com/open-telemetry/opentelemetry-operator/internal/autodetect/rbac"
+	"github.com/open-telemetry/opentelemetry-operator/internal/config"
 	"github.com/open-telemetry/opentelemetry-operator/pkg/featuregate"
 )
 
@@ -45,8 +48,12 @@ func TestGetParams_TelemetryAdvisor(t *testing.T) {
 		Namespace: "ns-a",
 		Labels:    map[string]string{"tier": "gateway"},
 	}}
+	// The operator runs the TelemetryAdvisor controller with this configuration and the gate.
+	cfg := config.New()
+	cfg.CollectorAvailability = autodetectcollector.Available
+	cfg.Internal.CreateNamespacedRBACPermissions = rbac.Available
 	reconciler := func(cl client.Client) *OpenTelemetryCollectorReconciler {
-		return &OpenTelemetryCollectorReconciler{Client: cl, log: logr.Discard()}
+		return &OpenTelemetryCollectorReconciler{Client: cl, log: logr.Discard(), config: cfg}
 	}
 	countAdvisorLists := func(listed *bool, err error) interceptor.Funcs {
 		return interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
@@ -96,6 +103,24 @@ func TestGetParams_TelemetryAdvisor(t *testing.T) {
 			WithInterceptorFuncs(countAdvisorLists(&listed, nil)).Build()
 
 		params, err := reconciler(cl).GetParams(t.Context(), instance)
+
+		require.NoError(t, err)
+		assert.Nil(t, params.TelemetryAdvisor)
+		assert.False(t, listed)
+	})
+
+	t.Run("an operator that cannot manage Roles lists nothing", func(t *testing.T) {
+		// The TelemetryAdvisor controller does not run, so no advisor Service exists to tap
+		// toward (R47).
+		setTelemetryAdvisorGate(t, true)
+		listed := false
+		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).
+			WithObjects(advisor("owner", "ns-a", nil)).
+			WithInterceptorFuncs(countAdvisorLists(&listed, nil)).Build()
+		r := reconciler(cl)
+		r.config.Internal.CreateNamespacedRBACPermissions = rbac.NotAvailable
+
+		params, err := r.GetParams(t.Context(), instance)
 
 		require.NoError(t, err)
 		assert.Nil(t, params.TelemetryAdvisor)

@@ -210,8 +210,10 @@ func (r *OpenTelemetryCollectorReconciler) GetParams(ctx context.Context, instan
 	}
 
 	// As for policies, a collector being deleted needs no advisor, and a failed list fails the
-	// reconcile rather than silently removing the tap.
-	if featuregate.EnableTelemetryAdvisor.IsEnabled() && instance.DeletionTimestamp == nil {
+	// reconcile rather than silently removing the tap. An operator that does not run the
+	// TelemetryAdvisor controller creates no advisor Service, so it loads no advisor and taps no
+	// collector.
+	if advisorsEnabled, _ := TelemetryAdvisorControllerEnabled(r.config); advisorsEnabled && instance.DeletionTimestamp == nil {
 		advisors := &v1alpha1.TelemetryAdvisorList{}
 		if err := r.List(ctx, advisors, client.InNamespace(instance.Namespace)); err != nil {
 			return p, fmt.Errorf("failed to list telemetry advisors: %w", err)
