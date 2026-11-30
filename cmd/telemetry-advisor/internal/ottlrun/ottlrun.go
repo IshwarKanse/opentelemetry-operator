@@ -467,15 +467,25 @@ func runPass(ctx context.Context, fn func(ctx context.Context, g *passGuard) pas
 		ch <- fn(passCtx, guard)
 	}()
 
-	select {
-	case out := <-ch:
+	finishedOutput := func(out passOutput) passOutput {
 		// Whatever the pass reported, an aborted pass produced partial work.
 		if out.abortErr == nil {
 			out.abortErr = guard.abortErr()
 		}
 		return out
+	}
+	select {
+	case out := <-ch:
+		return finishedOutput(out)
 	case <-passCtx.Done():
-		return passOutput{fatal: passStopError(ctx, passCtx)}
+		// The pass goroutine sends its output before it cancels passCtx, so an
+		// output that is there now came from a pass that finished.
+		select {
+		case out := <-ch:
+			return finishedOutput(out)
+		default:
+			return passOutput{fatal: passStopError(ctx, passCtx)}
+		}
 	}
 }
 

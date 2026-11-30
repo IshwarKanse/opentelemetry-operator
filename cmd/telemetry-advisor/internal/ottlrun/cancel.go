@@ -54,8 +54,15 @@ import (
 // filter is covered in full.
 
 // passBudget bounds how long one pass (building and running the processors
-// once) may take. Each pass gets its own budget; tests shrink it.
-var passBudget = 5 * time.Second
+// once over one document of at most MaxInputBytes) may take. Each pass gets its
+// own budget; tests shrink it.
+//
+// The telemetry advisor replays a full log store (64 MiB of OTLP) as about 90
+// documents, two passes each. On one CPU, with the heap at 95% of the
+// advisor's soft memory limit, the slowest document took 0.11 s for both
+// passes. 15 s leaves a slow or CPU-starved node a wide margin, and still
+// stops a runaway config within one analysis pass.
+var passBudget = 15 * time.Second
 
 // slotWaitBudget bounds how long a caller waits for the engine slot. A caller's
 // context may carry no deadline of its own, so the wait is capped here as well
@@ -134,7 +141,14 @@ func watchPass(ctx context.Context, g *passGuard, done <-chan struct{}, heapBudg
 		case <-done:
 			return
 		case <-ctx.Done():
-			g.trip(errors.New("aborted: the run exceeded the engine's execution budget"))
+			// The pass goroutine closes done before it cancels ctx, so a pass
+			// whose own cancel ended ctx has finished: only a pass that is still
+			// running has run out of time, or been cancelled by the caller.
+			select {
+			case <-done:
+			default:
+				g.trip(errors.New("aborted: the run exceeded the engine's execution budget"))
+			}
 			return
 		case <-ticker.C:
 			if heapInUseBytes() > baseline+heapBudget {

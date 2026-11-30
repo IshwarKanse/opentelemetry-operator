@@ -188,6 +188,32 @@ func TestRunPass_BudgetExceeded(t *testing.T) {
 	}
 }
 
+// TestRunPass_FinishedPassIsNeverOverBudget: the pass goroutine cancels the pass's context once
+// it has finished, so the watchdog and runPass both see a finished pass's context done. Neither
+// may take that for the budget running out. The watchdog samples the heap every microsecond, so
+// that it is often between two waits when the pass finishes.
+func TestRunPass_FinishedPassIsNeverOverBudget(t *testing.T) {
+	setPassBudget(t, time.Minute)
+	setHeapBudget(t, 1<<40, time.Microsecond)
+
+	aborted, fatal := 0, 0
+	const passes = 50_000
+	for range passes {
+		out := runPass(context.Background(), func(context.Context, *passGuard) passOutput {
+			return passOutput{recordsIn: 1}
+		})
+		if out.abortErr != nil {
+			aborted++
+		}
+		if out.fatal != nil {
+			fatal++
+		}
+	}
+	if aborted != 0 || fatal != 0 {
+		t.Errorf("of %d passes that finished in time, %d were reported aborted and %d over budget", passes, aborted, fatal)
+	}
+}
+
 // TestRunPass_CallerCancelIsDistinguished covers C1.6: a cancelled caller must
 // not be reported as the engine running out of time.
 func TestRunPass_CallerCancelIsDistinguished(t *testing.T) {
