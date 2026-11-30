@@ -22,6 +22,11 @@ import (
 // containerAttribute is the resource attribute that holds the Kubernetes container name.
 const containerAttribute = "k8s.container.name"
 
+// maxSeverityTexts is the most distinct severity texts, ignoring case, that the allowlist of a
+// finding holds (matchers). A pattern whose records have more makes no finding: so many texts
+// name no set of levels, and the allowlist of a finding must name every text it selects.
+const maxSeverityTexts = 32
+
 var logger = ctrllog.Log.WithName("analyze")
 
 // drainConfig returns the settings of the Drain log clustering, in one place.
@@ -110,9 +115,10 @@ type logCluster struct {
 	records int
 	// debugRecords is how many of the records are DEBUG or TRACE.
 	debugRecords int
-	// severityTexts are the severity texts of the records, by their lowercase form, each with
-	// its first spelling.
-	severityTexts map[string]string
+	// severityTexts are the distinct severity texts of the records, ignoring case as
+	// strings.EqualFold does, each in its first spelling. It holds at most maxSeverityTexts+1
+	// texts: more than maxSeverityTexts means too many (addSeverityText).
+	severityTexts []string
 	bytes         int64
 	bodies        []string
 	samples       []sample
@@ -279,9 +285,7 @@ func (g *logGroup) add(body, severityText string, size int64) {
 		c.debugRecords++
 	}
 	if severityText != "" {
-		if _, seen := c.severityTexts[strings.ToLower(severityText)]; !seen {
-			c.severityTexts[strings.ToLower(severityText)] = severityText
-		}
+		c.severityTexts = addSeverityText(c.severityTexts, severityText)
 	}
 	c.bytes += size
 	c.bodies = append(c.bodies, body)
@@ -293,7 +297,7 @@ func (g *logGroup) add(body, severityText string, size int64) {
 // newLogCluster returns an empty cluster of Drain's cluster (nil for a cluster of a layout alone)
 // whose first record has the tokens, of the shape and classes.
 func newLogCluster(cluster *drain.LogCluster, shape []slot, tokens []string, classes []valueClass) *logCluster {
-	c := &logCluster{cluster: cluster, shape: shape, constants: make([]string, len(tokens)), severityTexts: map[string]string{}}
+	c := &logCluster{cluster: cluster, shape: shape, constants: make([]string, len(tokens))}
 	for i, class := range classes {
 		if class.restorable() {
 			c.constants[i] = tokens[i]
@@ -339,10 +343,8 @@ func (c *logCluster) template() ([]templatePart, bool) {
 func (c *logCluster) absorb(other *logCluster) {
 	c.records += other.records
 	c.debugRecords += other.debugRecords
-	for lower, text := range other.severityTexts {
-		if _, seen := c.severityTexts[lower]; !seen {
-			c.severityTexts[lower] = text
-		}
+	for _, text := range other.severityTexts {
+		c.severityTexts = addSeverityText(c.severityTexts, text)
 	}
 	c.bytes += other.bytes
 	c.bodies = append(c.bodies, other.bodies...)
@@ -368,7 +370,7 @@ func (g *logGroup) patterns() (templates []string, byTemplate map[string]*logClu
 		}
 		p, ok := byTemplate[template]
 		if !ok {
-			p = &logCluster{regex: regex, severityTexts: map[string]string{}}
+			p = &logCluster{regex: regex}
 			byTemplate[template] = p
 			templates = append(templates, template)
 		}
@@ -402,6 +404,20 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 		if err != nil || !matchesAll(re, c.bodies) {
 			logger.V(1).Info("skipped a log pattern whose regex does not match all its records", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template, "regex", pattern)
 			continue
+		}
+		if g.hasSeverityText {
+			if len(c.severityTexts) > maxSeverityTexts {
+				logger.V(1).Info("skipped a log pattern with too many severity texts", "namespace", g.namespace, "container", g.container, "template", template, "maxSeverityTexts", maxSeverityTexts)
+				continue
+			}
+			// Checked as the body regex is, in the form the operator renders it, which compiles it
+			// too: a text that is not valid UTF-8 makes a pattern that does not compile.
+			allowlist := severityAllowlist(c.severityTexts)
+			re, err := regexp.Compile("(?i)" + allowlist)
+			if err != nil || !matchesAll(re, c.severityTexts) {
+				logger.V(1).Info("skipped a log pattern whose severity allowlist does not match all its severity texts", "namespace", g.namespace, "container", g.container, "template", template, "regex", allowlist)
+				continue
+			}
 		}
 
 		match := append(g.matchers(c), v1alpha1.Matcher{LogField: "body", Regex: new(pattern)})
@@ -455,12 +471,26 @@ func (g *logGroup) matchers(c *logCluster) []v1alpha1.Matcher {
 
 // severityAllowlist returns the regex, to match ignoring case, of exactly the given severity
 // texts: each quoted, sorted by their lowercase form.
-func severityAllowlist(texts map[string]string) string {
-	quoted := make([]string, 0, len(texts))
-	for _, lower := range slices.Sorted(maps.Keys(texts)) {
-		quoted = append(quoted, regexp.QuoteMeta(texts[lower]))
+func severityAllowlist(texts []string) string {
+	sorted := slices.Clone(texts)
+	slices.SortFunc(sorted, func(a, b string) int {
+		return cmp.Or(cmp.Compare(strings.ToLower(a), strings.ToLower(b)), cmp.Compare(a, b))
+	})
+	quoted := make([]string, len(sorted))
+	for i, text := range sorted {
+		quoted[i] = regexp.QuoteMeta(text)
 	}
 	return "^(" + strings.Join(quoted, "|") + ")$"
+}
+
+// addSeverityText returns texts with text added, unless texts holds it already ignoring case, as
+// strings.EqualFold and a case-insensitive regex compare, or holds more than maxSeverityTexts
+// texts: past that many, which texts they are no longer matters.
+func addSeverityText(texts []string, text string) []string {
+	if len(texts) > maxSeverityTexts || slices.ContainsFunc(texts, func(t string) bool { return strings.EqualFold(t, text) }) {
+		return texts
+	}
+	return append(texts, text)
 }
 
 // clusterTemplate returns the template of a Drain cluster. The library keeps it unexported; its

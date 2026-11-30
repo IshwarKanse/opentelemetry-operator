@@ -437,6 +437,67 @@ func TestLogs_SeverityAllowlist(t *testing.T) {
 	}, allowlists)
 }
 
+func TestLogs_SeverityAllowlistFoldsCase(t *testing.T) {
+	// "ſtatus" (with U+017F, a long s) equals "Status" ignoring case, as strings.EqualFold and a
+	// case-insensitive regex see it, but not by its lowercase form: it is one text.
+	var records []rec
+	for i, text := range []string{"Status", "ſtatus", "STATUS"} {
+		records = append(records, rec{namespace: "shop", container: "api", sevText: text, body: fmt.Sprintf("processed order %d", 1000+i)})
+	}
+
+	findings := Logs(buildLogs(records...), defaultRules(t))
+
+	require.Len(t, findings, 1)
+	assert.Equal(t, v1alpha1.Matcher{LogField: "severity_text", Regex: new(`^(Status)$`), CaseInsensitive: true}, findings[0].Match[2])
+}
+
+func TestLogs_SeverityAllowlistIsCapped(t *testing.T) {
+	// records returns n records of one pattern, each with its own severity text.
+	records := func(n int) []rec {
+		return repeat(n, func(i int) rec {
+			return rec{namespace: "shop", container: "api", sevText: fmt.Sprintf("L%02d", i), body: fmt.Sprintf("processed order %d", 1000+i)}
+		})
+	}
+
+	t.Run("at the cap", func(t *testing.T) {
+		findings := Logs(buildLogs(records(maxSeverityTexts)...), defaultRules(t))
+
+		require.Len(t, findings, 1)
+		allowlist := *findings[0].Match[2].Regex
+		assert.Equal(t, maxSeverityTexts, strings.Count(allowlist, "|")+1)
+		assert.True(t, strings.HasPrefix(allowlist, "^(L00|L01|"), allowlist)
+	})
+
+	t.Run("above the cap", func(t *testing.T) {
+		// So many texts name no set of levels: the pattern makes no finding (fail closed).
+		assert.Empty(t, Logs(buildLogs(records(maxSeverityTexts+1)...), defaultRules(t)))
+	})
+
+	t.Run("above the cap only once layouts merge", func(t *testing.T) {
+		// "user 12 logged in" and "user bob logged in" are two clusters of one template. Each has
+		// fewer texts than the cap; the finding of their template would have more.
+		var merged []rec
+		for i := range 20 {
+			merged = append(merged,
+				rec{namespace: "shop", container: "api", sevText: fmt.Sprintf("N%02d", i), body: fmt.Sprintf("user %d logged in", 1000+i)},
+				rec{namespace: "shop", container: "api", sevText: fmt.Sprintf("W%02d", i), body: fmt.Sprintf("user %s logged in", []string{"bob", "alice", "carol", "dave"}[i%4])},
+			)
+		}
+
+		assert.Empty(t, Logs(buildLogs(merged...), defaultRules(t)))
+	})
+}
+
+func TestLogs_SeverityAllowlistMustCompile(t *testing.T) {
+	// A severity text that is not valid UTF-8 makes an allowlist that does not compile, which
+	// the operator would reject: the pattern makes no finding, as when its body regex fails.
+	records := repeat(20, func(i int) rec {
+		return rec{namespace: "shop", container: "api", sevText: "INFO\xff", body: fmt.Sprintf("processed order %d", 1000+i)}
+	})
+
+	assert.Empty(t, Logs(buildLogs(records...), defaultRules(t)))
+}
+
 // TestLogs_MatchAndExclusionsNeverSelectProtected checks the safety property of a finding: its
 // Match with the rules' exclusions selects no protected record of the input, in its own group or
 // in another one.
