@@ -31,7 +31,8 @@ const (
 	// ReasonPartialTrace is a trace policy that drops some spans of a trace and keeps others, or
 	// drops a span whose parent is not in the sample.
 	ReasonPartialTrace = "PartialTrace"
-	// ReasonOrphanedSpans is a policy that keeps spans whose parent span it drops.
+	// ReasonOrphanedSpans is a policy that keeps spans whose parent span it drops. A trace policy
+	// that does so also drops part of a trace, and is rejected with ReasonPartialTrace (see Run).
 	ReasonOrphanedSpans = "OrphanedSpans"
 	// ReasonNothingDropped is a policy that drops nothing from the sample.
 	ReasonNothingDropped = "NothingDropped"
@@ -48,16 +49,19 @@ type Result struct {
 	Dropped int64
 	// Kept is the number of replayed records that the processor kept.
 	Kept int64
-	// ProtectedDropped is the number of protected records that the processor dropped. A span is
-	// protected when its trace holds a span with an error status and the rules protect such
-	// traces, or when its resource's k8s.namespace.name is a protected namespace.
+	// ProtectedDropped is the number of protected records that the processor dropped. A log
+	// record is protected when the rules protect it (protect.Rules.Log). A span is protected
+	// when its trace holds a span with an error status and the rules protect such traces
+	// (TracesWithErrors), or when its resource's k8s.namespace.name is a protected namespace.
 	ProtectedDropped int64
 	// PartialTraces is the number of traces that a trace policy drops in part: the processor
 	// dropped some of their spans and kept others, or dropped a span whose parent span ID is set
 	// but not in the sample.
 	PartialTraces int64
 	// OrphanedSpans is the number of spans kept without the rest of their trace: spans that have a
-	// parent span ID, whose parent was replayed and dropped.
+	// parent span ID, whose parent was replayed and dropped. The trace of such a span is dropped
+	// in part, so PartialTraces counts it too and the Reason is ReasonPartialTrace, never
+	// ReasonOrphanedSpans. It is zero for a log policy.
 	OrphanedSpans int64
 	// Skipped is the number of records left out of the replay because each one alone is larger
 	// than ottlrun.MaxInputBytes as an OTLP JSON document. For a trace policy, it is the number
@@ -82,12 +86,17 @@ type Result struct {
 // Run renders a policy, replays the sample through the processor it renders to, and reports what
 // the processor dropped. The sample is split into OTLP JSON documents of at most
 // ottlrun.MaxInputBytes, each record with its resource and scope, and the counts of all of them
-// are summed. A policy is accepted only when the processor dropped records, no protected record
-// (by r.Log), and no orphaned span, and every document ran without an error. Run does not change
-// the sample.
+// are summed. A policy is accepted only when the processor dropped records and no protected
+// record, and every document ran without an error. A log record is protected when r.Log protects
+// it. Run does not change the sample.
 //
 // A trace policy replays the spans of the sample instead, in documents that each hold whole
-// traces, and is also rejected when it drops part of a trace or orphans a span (see runTraces).
+// traces (see runTraces). A span is protected when its trace holds a span with an error status
+// and r.TracesWithErrors is set, or when its resource's k8s.namespace.name is one of
+// r.Namespaces. A trace policy is also rejected when it drops part of a trace (ReasonPartialTrace)
+// or keeps a span whose parent span it drops. Such a span's trace is dropped in part, which is
+// checked first, so a trace policy is never rejected with ReasonOrphanedSpans;
+// Result.OrphanedSpans still counts the spans.
 func Run(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r protect.Rules) Result {
 	res := Result{EngineVersion: ottlrun.EngineVersion}
 
