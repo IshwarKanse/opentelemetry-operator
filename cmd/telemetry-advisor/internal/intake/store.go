@@ -33,7 +33,9 @@ const (
 	MaxSpanBytes = 32 << 20
 	// MaxStoreBytes is the most OTLP bytes the store keeps across all collectors. Over it, the
 	// collector that holds the most bytes gives up its oldest batch. An analysis pass copies one
-	// collector at a time (Snapshot), so the store and one copy are what a pass holds.
+	// collector at a time (Snapshot), so the store and one copy are what a pass holds. The caps
+	// are sized for one collector: its store at MaxLogBytes and MaxSpanBytes, and the pass's copy
+	// of it, fit under the container's 512Mi memory limit; several busy collectors may not.
 	MaxStoreBytes = 160 << 20
 	// MaxCollectors is the most collectors the store and the receiver's counters track. The
 	// collector name comes from an unauthenticated header that any pod can set, so it must not

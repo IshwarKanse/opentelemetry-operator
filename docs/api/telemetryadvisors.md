@@ -269,7 +269,10 @@ Defaults to ["(?i)(error|fail|panic|exception|fatal|warn)"].<br/>
         <td><b>logTypes</b></td>
         <td>[]string</td>
         <td>
-          LogTypes protects log records whose openshift.log.type is one of these values.<br/>
+          LogTypes protects log records whose openshift.log.type is one of these values.
+Defaults to ["audit"]. An empty list protects no log type.<br/>
+          <br/>
+            <i>Default</i>: [audit]<br/>
         </td>
         <td>false</td>
       </tr><tr>

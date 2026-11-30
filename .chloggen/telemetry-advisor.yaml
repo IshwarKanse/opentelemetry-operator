@@ -23,3 +23,9 @@ subtext: |
   the operator also needs permission to manage Roles and RoleBindings. The advisor image defaults to
   `ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor` and is set with `RELATED_IMAGE_TELEMETRY_ADVISOR`
   or `--telemetry-advisor-image`.
+  The default manifests now grant the operator permission to manage Roles and RoleBindings. So even with both the
+  `operator.telemetrypolicy` and `operator.telemetryadvisor` gates off, the operator detects that it can manage
+  namespaced RBAC: every collector gets the operator's RBAC finalizer, the operator creates Roles and RoleBindings
+  when a collector's configuration needs them, and the webhook runs its namespaced privilege check on collectors.
+  The tap adds an exporter to each pipeline it taps. It does not retry, but while the advisor is down or slow, its
+  export errors can surface in the tapped pipelines.

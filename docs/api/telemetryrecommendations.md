@@ -836,7 +836,9 @@ TelemetryRecommendationStatus defines the observed state of TelemetryRecommendat
         <td><b>measuredDropped</b></td>
         <td>integer</td>
         <td>
-          MeasuredDropped is the number of records measured as dropped since the policy was applied.<br/>
+          MeasuredDropped is the filter processor's dropped-record counter of the policy in one
+collector pod, read through the collector's monitoring Service. It restarts from zero when
+that pod restarts, and with several pods it is the count of whichever pod answered.<br/>
           <br/>
             <i>Format</i>: int64<br/>
         </td>

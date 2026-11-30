@@ -171,7 +171,9 @@ type TelemetryRecommendationStatus struct {
 	// +optional
 	AppliedBy string `json:"appliedBy,omitempty"`
 
-	// MeasuredDropped is the number of records measured as dropped since the policy was applied.
+	// MeasuredDropped is the filter processor's dropped-record counter of the policy in one
+	// collector pod, read through the collector's monitoring Service. It restarts from zero when
+	// that pod restarts, and with several pods it is the count of whichever pod answered.
 	// +optional
 	MeasuredDropped int64 `json:"measuredDropped,omitempty"`
 }
