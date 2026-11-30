@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -27,6 +28,20 @@ const (
 	pathAttribute      = "url.path"
 	userAgentAttribute = "user_agent.original"
 )
+
+// The span attributes that hold the HTTP response status code: that of the current semantic
+// conventions, and the legacy one.
+const (
+	statusCodeAttribute       = "http.response.status_code"
+	legacyStatusCodeAttribute = "http.status_code"
+)
+
+// successStatusRegex matches the status codes of a successful probe or scrape: kubelet counts
+// 200 to 399 as a probe's success. It is fixed, not taken from the sample, so that a finding's
+// policy does not change from pass to pass with the codes the sample holds.
+const successStatusRegex = "^[23][0-9][0-9]$"
+
+var successStatus = regexp.MustCompile(successStatusRegex) //nolint:gocritic // the regex the policy renders, kept as written
 
 const (
 	// metricsPath is the route of metrics scrapes.
@@ -79,8 +94,11 @@ type sampledTrace struct {
 	// scrapeSpans is how many of the spans are scrapes: of /metrics or with a Prometheus user
 	// agent.
 	scrapeSpans int
-	bytes       int64
-	samples     []string
+	// statusSpans and legacyStatusSpans are how many of the spans have the span attribute
+	// http.response.status_code, and http.status_code.
+	statusSpans, legacyStatusSpans int
+	bytes                          int64
+	samples                        []string
 }
 
 // add adds a span of the trace, of a resource whose service.name is service and whose namespace
@@ -94,7 +112,8 @@ func (tr *sampledTrace) add(service string, protectedNamespace bool, span ptrace
 	switch {
 	case r.TracesWithErrors && span.Status().Code() == ptrace.StatusCodeError,
 		protectedNamespace,
-		service == "":
+		service == "",
+		failingStatus(attrs):
 		tr.candidate = false
 		return
 	case routeKey == "":
@@ -118,6 +137,12 @@ func (tr *sampledTrace) add(service string, protectedNamespace bool, span ptrace
 	if scrape {
 		tr.scrapeSpans++
 	}
+	if _, ok := attrs.Get(statusCodeAttribute); ok {
+		tr.statusSpans++
+	}
+	if _, ok := attrs.Get(legacyStatusCodeAttribute); ok {
+		tr.legacyStatusSpans++
+	}
 	tr.bytes += size
 	if len(tr.samples) < maxSamples {
 		tr.samples = append(tr.samples, sampleText(span.Name()+" "+route))
@@ -126,9 +151,24 @@ func (tr *sampledTrace) add(service string, protectedNamespace bool, span ptrace
 
 // traceFinding is what the candidate traces of one finding hold.
 type traceFinding struct {
-	spans, scrapeSpans int
-	bytes              int64
-	samples            []string
+	spans, scrapeSpans             int
+	statusSpans, legacyStatusSpans int
+	bytes                          int64
+	samples                        []string
+}
+
+// statusCodeKey returns the span attribute that holds the status code of every span of the
+// finding: http.response.status_code when every span has it, else http.status_code when every
+// span has that, else "".
+func (g *traceFinding) statusCodeKey() string {
+	switch g.spans {
+	case g.statusSpans:
+		return statusCodeAttribute
+	case g.legacyStatusSpans:
+		return legacyStatusCodeAttribute
+	default:
+		return ""
+	}
 }
 
 // Traces returns the findings of the spans t, sorted by Bytes, descending: the health probes and
@@ -141,8 +181,9 @@ type traceFinding struct {
 // when both attributes have one, and all the spans of the trace must share one route on one
 // attribute, so that the finding's matchers select every span of the trace and only spans on a
 // listed path. A trace with a span of status ERROR is not a candidate when r.TracesWithErrors is
-// set, nor is a trace with a span whose parent is not in the sample, which was partly evicted or
-// partly sampled. A probe or scrape known only by its user agent (starting with "kube-probe" or
+// set, nor is a trace with a span whose HTTP status code (http.response.status_code or
+// http.status_code) is outside 200 to 399, nor one with a span whose parent is not in the sample,
+// which was partly evicted or partly sampled. A probe or scrape known only by its user agent (starting with "kube-probe" or
 // "Prometheus"), on a route outside the list, is no finding: a matcher on its route would select
 // every request to that route.
 //
@@ -151,9 +192,13 @@ type traceFinding struct {
 // resource and scope are not counted, as for logs. A finding's kind is "scrape" when most of its
 // spans are of /metrics or have a Prometheus user agent, else "probe".
 //
-// The finding's matchers select its spans by service and route alone, so a span of the same
-// service and route inside a larger trace that the sample does not hold would be dropped too, and
-// orphan its children: the sample guards only what it contains, through the replay.
+// The finding's matchers select its spans by service and route and, when every span of the
+// finding has http.response.status_code, or else when every span has http.status_code, by a
+// status code of 200 to 399 on that attribute: a failing probe that the sample does not hold is
+// then kept. Without such a matcher, a span of the same service and route outside the sample is
+// dropped whatever its status, and a span of the same service and route inside a larger trace
+// that the sample does not hold would be dropped too, and orphan its children: the sample guards
+// only what it contains, through the replay.
 func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 	if t == (ptrace.Traces{}) {
 		return nil
@@ -205,6 +250,8 @@ func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 		}
 		g.spans += tr.spans
 		g.scrapeSpans += tr.scrapeSpans
+		g.statusSpans += tr.statusSpans
+		g.legacyStatusSpans += tr.legacyStatusSpans
 		g.bytes += tr.bytes
 		for _, sample := range tr.samples {
 			if len(g.samples) < maxSamples {
@@ -229,15 +276,19 @@ func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 		if 2*g.scrapeSpans > g.spans {
 			kind = KindScrape
 		}
+		match := []v1alpha1.Matcher{
+			{ResourceAttribute: serviceAttribute, Exact: new(key.service)},
+			{SpanAttribute: key.routeKey, Exact: new(key.route)},
+		}
+		if statusKey := g.statusCodeKey(); statusKey != "" {
+			match = append(match, v1alpha1.Matcher{SpanAttribute: statusKey, Regex: new(successStatusRegex)})
+		}
 		findings = append(findings, Finding{
-			Signal:      SignalTraces,
-			Kind:        kind,
-			Fingerprint: traceFingerprint(key.service, key.routeKey, key.route),
-			Title:       traceTitle(kind, key.service, key.route),
-			Match: []v1alpha1.Matcher{
-				{ResourceAttribute: serviceAttribute, Exact: new(key.service)},
-				{SpanAttribute: key.routeKey, Exact: new(key.route)},
-			},
+			Signal:       SignalTraces,
+			Kind:         kind,
+			Fingerprint:  traceFingerprint(key.service, key.routeKey, key.route),
+			Title:        traceTitle(kind, key.service, key.route),
+			Match:        match,
 			Records:      g.spans,
 			Bytes:        g.bytes,
 			SharePercent: share,
@@ -246,6 +297,18 @@ func Traces(t ptrace.Traces, r protect.Rules) []Finding {
 	}
 	slices.SortStableFunc(findings, func(a, b Finding) int { return cmp.Compare(b.Bytes, a.Bytes) })
 	return findings
+}
+
+// failingStatus reports whether a span with attrs has the span attribute
+// http.response.status_code or http.status_code with a value that successStatusRegex does not
+// match, such as a probe that failed with 503.
+func failingStatus(attrs pcommon.Map) bool {
+	for _, key := range []string{statusCodeAttribute, legacyStatusCodeAttribute} {
+		if v, ok := attrs.Get(key); ok && !successStatus.MatchString(v.AsString()) {
+			return true
+		}
+	}
+	return false
 }
 
 // whole reports whether the parent of every span of the trace that has one is in the sample.

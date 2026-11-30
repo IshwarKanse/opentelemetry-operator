@@ -29,7 +29,9 @@ type sp struct {
 	namespace         string
 	name              string
 	attrs             map[string]string
-	err               bool
+	// intAttrs are span attributes of type int, such as an HTTP status code.
+	intAttrs map[string]int64
+	err      bool
 }
 
 func testTraceID(n uint64) pcommon.TraceID {
@@ -65,6 +67,9 @@ func buildTraces(spans ...sp) ptrace.Traces {
 		span.SetName(s.name)
 		for k, v := range s.attrs {
 			span.Attributes().PutStr(k, v)
+		}
+		for k, v := range s.intAttrs {
+			span.Attributes().PutInt(k, v)
 		}
 		if s.err {
 			span.Status().SetCode(ptrace.StatusCodeError)
@@ -470,4 +475,72 @@ func TestTraces_ProbesOfManyTraces(t *testing.T) {
 
 	require.Len(t, findings, 1)
 	assert.Equal(t, 400, findings[0].Records)
+}
+
+// withStatus returns spans with the int span attribute key set to code.
+func withStatus(spans []sp, key string, code int64) []sp {
+	out := slices.Clone(spans)
+	for i := range out {
+		out[i].intAttrs = map[string]int64{key: code}
+	}
+	return out
+}
+
+func TestTraces_StatusCodeMatcher(t *testing.T) {
+	successful := v1alpha1.Matcher{SpanAttribute: "http.response.status_code", Regex: new("^[23][0-9][0-9]$")}
+	legacy := v1alpha1.Matcher{SpanAttribute: "http.status_code", Regex: new("^[23][0-9][0-9]$")}
+	route := []v1alpha1.Matcher{
+		{ResourceAttribute: "service.name", Exact: new("checkout")},
+		{SpanAttribute: "http.route", Exact: new("/healthz")},
+	}
+	for _, tt := range []struct {
+		name  string
+		spans []sp
+		want  []v1alpha1.Matcher
+	}{
+		{
+			name:  "every span has the status code",
+			spans: slices.Concat(withStatus(probes(50, 1, "checkout", "/healthz"), "http.response.status_code", 200), withStatus(probes(50, 51, "checkout", "/healthz"), "http.response.status_code", 204)),
+			want:  append(slices.Clone(route), successful),
+		},
+		{
+			name:  "every span has the legacy status code",
+			spans: withStatus(probes(100, 1, "checkout", "/healthz"), "http.status_code", 200),
+			want:  append(slices.Clone(route), legacy),
+		},
+		{
+			name:  "no span has a status code",
+			spans: probes(100, 1, "checkout", "/healthz"),
+			want:  route,
+		},
+		{
+			name:  "a span has no status code",
+			spans: slices.Concat(withStatus(probes(99, 1, "checkout", "/healthz"), "http.response.status_code", 200), probes(1, 100, "checkout", "/healthz")),
+			want:  route,
+		},
+		{
+			name:  "the spans have the status code under different attributes",
+			spans: slices.Concat(withStatus(probes(50, 1, "checkout", "/healthz"), "http.response.status_code", 200), withStatus(probes(50, 51, "checkout", "/healthz"), "http.status_code", 200)),
+			want:  route,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			findings := Traces(buildTraces(tt.spans...), traceRules(t, true))
+			require.Len(t, findings, 1)
+			assert.Equal(t, tt.want, findings[0].Match)
+			assert.Equal(t, 100, findings[0].Records)
+			assert.Equal(t, traceFingerprint("checkout", "http.route", "/healthz"), findings[0].Fingerprint, "the status code does not change the fingerprint")
+		})
+	}
+}
+
+func TestTraces_SkipsTracesWithAFailingStatusCode(t *testing.T) {
+	// A failing probe without an error status: the finding's status code matcher would keep it,
+	// so the finding does not count it.
+	for _, key := range []string{"http.response.status_code", "http.status_code"} {
+		spans := slices.Concat(withStatus(probes(100, 1, "checkout", "/healthz"), key, 200), withStatus(probes(5, 101, "checkout", "/healthz"), key, 503))
+		findings := Traces(buildTraces(spans...), traceRules(t, true))
+		require.Len(t, findings, 1, key)
+		assert.Equal(t, 100, findings[0].Records, key)
+	}
 }

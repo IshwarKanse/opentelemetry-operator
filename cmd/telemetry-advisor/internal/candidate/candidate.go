@@ -41,7 +41,8 @@ const (
 // For a trace finding, the policy drops the spans that the finding's matchers select (keep
 // percentage 0), except those of the protected namespaces. It carries no other exclusions: no
 // matcher can tell the spans of a trace with an error from the others, so the replay rejects a
-// policy that would drop them.
+// policy that would drop them. When its spans carry their HTTP status code, the finding's own
+// matchers select only successful ones, so a failing probe outside the sample is kept.
 func Policy(f analyze.Finding, collector, namespace string, r protect.Rules) v1alpha1.TelemetryPolicy {
 	if f.Signal == analyze.SignalTraces {
 		return tracePolicy(f, collector, namespace, r)

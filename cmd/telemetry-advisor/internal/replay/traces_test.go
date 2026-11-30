@@ -33,7 +33,9 @@ type tspan struct {
 	service, namespace, pod string
 	name                    string
 	attrs                   map[string]string
-	err                     bool
+	// intAttrs are span attributes of type int, such as an HTTP status code.
+	intAttrs map[string]int64
+	err      bool
 }
 
 func traceIDOf(n uint64) pcommon.TraceID {
@@ -79,6 +81,9 @@ func buildSpans(spans ...tspan) ptrace.Traces {
 		span.SetName(s.name)
 		for k, v := range s.attrs {
 			span.Attributes().PutStr(k, v)
+		}
+		for k, v := range s.intAttrs {
+			span.Attributes().PutInt(k, v)
 		}
 		if s.err {
 			span.Status().SetCode(ptrace.StatusCodeError)
@@ -228,6 +233,48 @@ func TestRun_Traces_DropsWholeProbeTraces(t *testing.T) {
 	assert.Equal(t, int64(0), res.Skipped)
 	assert.True(t, res.Accepted)
 	assert.Empty(t, res.Reason)
+}
+
+// withStatusCode returns spans with the int span attribute http.response.status_code set to code.
+func withStatusCode(spans []tspan, code int64) []tspan {
+	out := slices.Clone(spans)
+	for i := range out {
+		out[i].intAttrs = map[string]int64{"http.response.status_code": code}
+	}
+	return out
+}
+
+// TestRun_Traces_KeepsFailingProbesOutsideTheSample replays the policy of a probe finding whose
+// spans carry their HTTP status code on failing probes that the sample did not hold.
+func TestRun_Traces_KeepsFailingProbesOutsideTheSample(t *testing.T) {
+	rules := defaultRules(t)
+	sample := buildSpans(append(withStatusCode(probeTraces(300, 1), 200), orderTraces(100, 1001)...)...)
+	findings := analyze.Traces(sample, rules)
+	require.Len(t, findings, 1)
+	policy := candidate.Policy(findings[0], "gw", "observability", rules)
+	manifest, err := candidate.Manifest(policy, policy.Name)
+	require.NoError(t, err)
+	t.Logf("candidate:\n%s", manifest)
+
+	// The replay still proves the policy on the sample.
+	res := Run(context.Background(), policy, intake.Sample{Traces: sample}, rules)
+	require.Empty(t, res.Message)
+	assert.True(t, res.Accepted)
+	assert.Equal(t, int64(300), res.Dropped)
+
+	// Failing probes: a 503 with an error status, a 503 without one, and a 404.
+	failing := withStatusCode(probeTraces(3, 5001), 503)
+	failing[0].err = true
+	failing[2].intAttrs = map[string]int64{"http.response.status_code": 404}
+	res = Run(context.Background(), policy, intake.Sample{Traces: buildSpans(failing...)}, rules)
+	require.Empty(t, res.Message)
+	assert.Equal(t, int64(3), res.RecordsIn)
+	assert.Zero(t, res.Dropped, "the policy drops a failing probe")
+	assert.Zero(t, res.ProtectedDropped)
+
+	// A succeeding probe that the sample did not hold is dropped.
+	res = Run(context.Background(), policy, intake.Sample{Traces: buildSpans(withStatusCode(probeTraces(1, 6001), 204)...)}, rules)
+	assert.Equal(t, int64(1), res.Dropped)
 }
 
 func TestRun_Traces_RejectsWhenAnErrorTraceWouldDrop(t *testing.T) {
