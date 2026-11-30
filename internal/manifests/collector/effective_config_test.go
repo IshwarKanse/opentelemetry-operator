@@ -96,9 +96,10 @@ func TestEffectiveConfig_TapAfterPolicy(t *testing.T) {
 	assert.NotContains(t, tap.Processors, policyProcessor, "no policy in the advisor pipeline")
 	assert.NotContains(t, cfg.Service.Pipelines, "traces/telemetryadvisor")
 	assert.Equal(t, map[string]any{
-		"endpoint": "advisor-telemetry-advisor.default.svc:4317",
-		"tls":      map[string]any{"insecure": true},
-		"headers":  map[string]any{"x-telemetry-collector": "test"},
+		"endpoint":         "advisor-telemetry-advisor.default.svc:4317",
+		"tls":              map[string]any{"insecure": true},
+		"headers":          map[string]any{"x-telemetry-collector": "test"},
+		"retry_on_failure": map[string]any{"enabled": false},
 	}, cfg.Exporters.Object["otlp/telemetryadvisor"])
 	sampler, ok := cfg.Processors.Object["probabilistic_sampler/telemetryadvisor-logs"].(map[string]any)
 	require.True(t, ok)

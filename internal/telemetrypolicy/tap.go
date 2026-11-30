@@ -54,6 +54,9 @@ func tapPipelineName(signal Signal) string {
 // pipeline "<signal>/telemetryadvisor", which samples percent of what the connector receives and
 // exports it to endpoint over OTLP, with the header x-telemetry-collector set to collectorName.
 // Log records are sampled on a random attribute that the tap sets, since many have no trace ID.
+// The exporter does not retry: while the advisor is down or slow, the tap drops what it cannot
+// send rather than queueing it for minutes, which would fill its queue and could return errors
+// to the tapped pipelines.
 //
 // The tapped pipelines are those of the signal ("logs", "logs/...", "traces", "traces/...",
 // except "<signal>/telemetryadvisor") that have at least one exporter that is not a connector.
@@ -117,9 +120,10 @@ func ApplyTap(cfg *v1beta1.Config, collectorName string, percent int32, endpoint
 		cfg.Exporters.Object = map[string]any{}
 	}
 	cfg.Exporters.Object[tapExporterID] = map[string]any{
-		"endpoint": endpoint,
-		"tls":      map[string]any{"insecure": true},
-		"headers":  map[string]any{AdvisorCollectorHeader: collectorName},
+		"endpoint":         endpoint,
+		"tls":              map[string]any{"insecure": true},
+		"headers":          map[string]any{AdvisorCollectorHeader: collectorName},
+		"retry_on_failure": map[string]any{"enabled": false},
 	}
 }
 

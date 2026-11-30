@@ -72,10 +72,12 @@ func TestApplyTap_AddsSidePipelines(t *testing.T) {
 		Exporters:  []string{"otlp/telemetryadvisor"},
 	}, pipelines["traces/telemetryadvisor"])
 
+	// The tap drops what the advisor cannot take instead of retrying it.
 	assert.Equal(t, map[string]any{
-		"endpoint": tapEndpoint,
-		"tls":      map[string]any{"insecure": true},
-		"headers":  map[string]any{"x-telemetry-collector": "gw"},
+		"endpoint":         tapEndpoint,
+		"tls":              map[string]any{"insecure": true},
+		"headers":          map[string]any{"x-telemetry-collector": "gw"},
+		"retry_on_failure": map[string]any{"enabled": false},
 	}, cfg.Exporters.Object["otlp/telemetryadvisor"])
 	assert.Contains(t, cfg.Exporters.Object, "debug", "user exporters are kept")
 
