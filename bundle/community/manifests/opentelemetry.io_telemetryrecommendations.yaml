@@ -1,0 +1,346 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  creationTimestamp: null
+  labels:
+    app.kubernetes.io/name: opentelemetry-operator
+  name: telemetryrecommendations.opentelemetry.io
+spec:
+  group: opentelemetry.io
+  names:
+    kind: TelemetryRecommendation
+    listKind: TelemetryRecommendationList
+    plural: telemetryrecommendations
+    singular: telemetryrecommendation
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - description: The collector the finding is about
+      jsonPath: .spec.collectorRef
+      name: Collector
+      type: string
+    - description: The signal of the finding
+      jsonPath: .spec.signal
+      name: Signal
+      type: string
+    - description: The finding
+      jsonPath: .spec.title
+      name: Finding
+      type: string
+    - description: The finding's percent of the sampled bytes
+      jsonPath: .spec.evidence.sharePercent
+      name: Share
+      type: integer
+    - description: The risk of applying the recommendation
+      jsonPath: .spec.risk
+      name: Risk
+      type: string
+    - description: Proposed, Applied or Stale
+      jsonPath: .status.state
+      name: State
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              collectorRef:
+                type: string
+              evidence:
+                properties:
+                  estimatedBytesPerMonth:
+                    format: int64
+                    type: integer
+                  recordsSampled:
+                    format: int64
+                    type: integer
+                  samplePercent:
+                    format: int32
+                    type: integer
+                  samples:
+                    items:
+                      maxLength: 300
+                      type: string
+                    maxItems: 3
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  sharePercent:
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                  window:
+                    type: string
+                required:
+                - estimatedBytesPerMonth
+                - recordsSampled
+                - samplePercent
+                - sharePercent
+                - window
+                type: object
+              explanation:
+                type: string
+              fingerprint:
+                type: string
+              manifest:
+                type: string
+              policy:
+                properties:
+                  description:
+                    type: string
+                  enabled:
+                    type: boolean
+                  id:
+                    type: string
+                  log:
+                    properties:
+                      keep:
+                        pattern: ^(all|none|(100|[1-9]?[0-9])%|[0-9]+/(s|m))$
+                        type: string
+                      match:
+                        items:
+                          properties:
+                            caseInsensitive:
+                              type: boolean
+                            contains:
+                              type: string
+                            endsWith:
+                              type: string
+                            exact:
+                              type: string
+                            exists:
+                              type: boolean
+                            logAttribute:
+                              type: string
+                            logField:
+                              enum:
+                              - body
+                              - severity_text
+                              type: string
+                            negate:
+                              type: boolean
+                            regex:
+                              type: string
+                            resourceAttribute:
+                              type: string
+                            scopeAttribute:
+                              type: string
+                            spanAttribute:
+                              type: string
+                            startsWith:
+                              type: string
+                            traceField:
+                              enum:
+                              - name
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: exactly one of logField, logAttribute, resourceAttribute,
+                              scopeAttribute, traceField or spanAttribute must be
+                              set
+                            rule: '(has(self.logField) ? 1 : 0) + (has(self.logAttribute)
+                              ? 1 : 0) + (has(self.resourceAttribute) ? 1 : 0) + (has(self.scopeAttribute)
+                              ? 1 : 0) + (has(self.traceField) ? 1 : 0) + (has(self.spanAttribute)
+                              ? 1 : 0) == 1'
+                          - message: exactly one of exact, regex, startsWith, endsWith,
+                              contains or exists must be set
+                            rule: '(has(self.exact) ? 1 : 0) + (has(self.regex) ?
+                              1 : 0) + (has(self.startsWith) ? 1 : 0) + (has(self.endsWith)
+                              ? 1 : 0) + (has(self.contains) ? 1 : 0) + (has(self.exists)
+                              ? 1 : 0) == 1'
+                        maxItems: 32
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      transform:
+                        properties:
+                          remove:
+                            items:
+                              properties:
+                                logAttribute:
+                                  type: string
+                                resourceAttribute:
+                                  type: string
+                              type: object
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        type: object
+                    required:
+                    - match
+                    type: object
+                  name:
+                    type: string
+                  trace:
+                    properties:
+                      keep:
+                        properties:
+                          percentage:
+                            format: int32
+                            maximum: 100
+                            minimum: 0
+                            type: integer
+                        required:
+                        - percentage
+                        type: object
+                      match:
+                        items:
+                          properties:
+                            caseInsensitive:
+                              type: boolean
+                            contains:
+                              type: string
+                            endsWith:
+                              type: string
+                            exact:
+                              type: string
+                            exists:
+                              type: boolean
+                            logAttribute:
+                              type: string
+                            logField:
+                              enum:
+                              - body
+                              - severity_text
+                              type: string
+                            negate:
+                              type: boolean
+                            regex:
+                              type: string
+                            resourceAttribute:
+                              type: string
+                            scopeAttribute:
+                              type: string
+                            spanAttribute:
+                              type: string
+                            startsWith:
+                              type: string
+                            traceField:
+                              enum:
+                              - name
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: exactly one of logField, logAttribute, resourceAttribute,
+                              scopeAttribute, traceField or spanAttribute must be
+                              set
+                            rule: '(has(self.logField) ? 1 : 0) + (has(self.logAttribute)
+                              ? 1 : 0) + (has(self.resourceAttribute) ? 1 : 0) + (has(self.scopeAttribute)
+                              ? 1 : 0) + (has(self.traceField) ? 1 : 0) + (has(self.spanAttribute)
+                              ? 1 : 0) == 1'
+                          - message: exactly one of exact, regex, startsWith, endsWith,
+                              contains or exists must be set
+                            rule: '(has(self.exact) ? 1 : 0) + (has(self.regex) ?
+                              1 : 0) + (has(self.startsWith) ? 1 : 0) + (has(self.endsWith)
+                              ? 1 : 0) + (has(self.contains) ? 1 : 0) + (has(self.exists)
+                              ? 1 : 0) == 1'
+                        maxItems: 32
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    required:
+                    - match
+                    type: object
+                required:
+                - id
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: exactly one of log or trace must be set
+                  rule: has(self.log) != has(self.trace)
+              renderedConfig:
+                type: string
+              replay:
+                properties:
+                  engineVersion:
+                    type: string
+                  orphanedSpans:
+                    format: int64
+                    type: integer
+                  protectedDropped:
+                    format: int64
+                    type: integer
+                  recordsDropped:
+                    format: int64
+                    type: integer
+                  recordsIn:
+                    format: int64
+                    type: integer
+                  recordsKept:
+                    format: int64
+                    type: integer
+                required:
+                - engineVersion
+                - orphanedSpans
+                - protectedDropped
+                - recordsDropped
+                - recordsIn
+                - recordsKept
+                type: object
+              risk:
+                enum:
+                - Low
+                - Medium
+                type: string
+              signal:
+                enum:
+                - logs
+                - traces
+                type: string
+              title:
+                maxLength: 120
+                pattern: ^[^\r\n]*$
+                type: string
+              usedBy:
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: atomic
+            required:
+            - collectorRef
+            - evidence
+            - fingerprint
+            - manifest
+            - policy
+            - renderedConfig
+            - replay
+            - risk
+            - signal
+            - title
+            type: object
+          status:
+            properties:
+              appliedBy:
+                type: string
+              measuredDropped:
+                format: int64
+                type: integer
+              state:
+                enum:
+                - Proposed
+                - Applied
+                - Stale
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: null
+  storedVersions: null

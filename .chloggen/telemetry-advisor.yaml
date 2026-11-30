@@ -1,0 +1,25 @@
+# One of 'breaking', 'deprecation', 'new_component', 'enhancement', 'bug_fix'
+change_type: new_component
+
+# The name of the component, or a single word describing the area of concern, (e.g. collector, target allocator, auto-instrumentation, opamp, github action)
+component: telemetry advisor
+
+# A brief description of the change. Surround your text with quotes ("") if it needs to start with a backtick (`).
+note: Add the TelemetryAdvisor and TelemetryRecommendation CRDs and the telemetry advisor, which recommends telemetry policies that drop low-value logs and traces.
+
+# One or more tracking issues related to the change
+issues: [0]
+
+# (Optional) One or more lines of additional information to render under the primary note.
+# These lines will be padded with 2 spaces and then inserted directly into the document.
+# Use pipe (|) for multiline entries.
+subtext: |
+  For each TelemetryAdvisor, the operator runs an advisor workload and adds a pipeline to each collector the
+  advisor selects that sends it a sample of the collector's logs and traces. The advisor finds repeated,
+  low-value log patterns and probe spans, replays each candidate TelemetryPolicy on the sample through the
+  filter processor, and publishes the candidates that drop data and no protected record as TelemetryRecommendation
+  resources. It does not apply them. An optional language model describes the findings.
+  Reconciliation is disabled by default. Enable it with the `--feature-gates=+operator.telemetryadvisor` feature gate;
+  the operator also needs permission to manage Roles and RoleBindings. The advisor image defaults to
+  `ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor` and is set with `RELATED_IMAGE_TELEMETRY_ADVISOR`
+  or `--telemetry-advisor-image`.

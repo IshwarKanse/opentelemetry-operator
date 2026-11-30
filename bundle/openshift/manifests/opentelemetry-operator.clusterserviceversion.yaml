@@ -89,7 +89,7 @@ metadata:
     categories: Logging & Tracing,Monitoring,Observability
     certified: "false"
     containerImage: ghcr.io/open-telemetry/opentelemetry-operator/opentelemetry-operator
-    createdAt: "2026-11-24T18:25:38Z"
+    createdAt: "2026-11-30T00:18:52Z"
     description: Provides the OpenTelemetry components, including the Collector
     operators.operatorframework.io/builder: operator-sdk-v1.29.0
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v3
@@ -219,6 +219,15 @@ spec:
           mode) should be created for the service managed by the OpenTelemetry Operator.
         displayName: Create ServiceMonitors for OpenTelemetry Collector
         path: observability.metrics.enableMetrics
+      version: v1alpha1
+    - kind: TelemetryAdvisor
+      name: telemetryadvisors.opentelemetry.io
+      version: v1alpha1
+    - kind: TelemetryPolicy
+      name: telemetrypolicies.opentelemetry.io
+      version: v1alpha1
+    - kind: TelemetryRecommendation
+      name: telemetryrecommendations.opentelemetry.io
       version: v1alpha1
   description: |-
     OpenTelemetry is a collection of tools, APIs, and SDKs. You use it to instrument, generate, collect, and export telemetry data (metrics, logs, and traces) for analysis in order to understand your software's performance and behavior.
@@ -414,6 +423,7 @@ spec:
           - clusterobservabilities/finalizers
           - opampbridges/finalizers
           - targetallocators/finalizers
+          - telemetryadvisors/finalizers
           verbs:
           - update
         - apiGroups:
@@ -425,10 +435,35 @@ spec:
           - opentelemetrycollectors/finalizers
           - opentelemetrycollectors/status
           - targetallocators/status
+          - telemetryadvisors/status
+          - telemetrypolicies/status
           verbs:
           - get
           - patch
           - update
+        - apiGroups:
+          - opentelemetry.io
+          resources:
+          - telemetryadvisors
+          - telemetrypolicies
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
+          - opentelemetry.io
+          resources:
+          - telemetryrecommendations
+          - telemetryrecommendations/status
+          verbs:
+          - create
+          - delete
+          - deletecollection
+          - get
+          - list
+          - patch
+          - update
+          - watch
         - apiGroups:
           - operators.coreos.com
           resources:
@@ -443,6 +478,19 @@ spec:
           - policy
           resources:
           - poddisruptionbudgets
+          verbs:
+          - create
+          - delete
+          - get
+          - list
+          - patch
+          - update
+          - watch
+        - apiGroups:
+          - rbac.authorization.k8s.io
+          resources:
+          - rolebindings
+          - roles
           verbs:
           - create
           - delete
@@ -532,6 +580,8 @@ spec:
                   value: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:0.164.0
                 - name: RELATED_IMAGE_TARGET_ALLOCATOR
                   value: ghcr.io/open-telemetry/opentelemetry-operator/target-allocator:0.164.0
+                - name: RELATED_IMAGE_TELEMETRY_ADVISOR
+                  value: ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor:0.164.0
                 - name: METRICS_TLS_CERT_FILE
                   value: /var/run/tls/server/tls.crt
                 - name: METRICS_TLS_KEY_FILE
@@ -725,6 +775,8 @@ spec:
     name: collector
   - image: ghcr.io/open-telemetry/opentelemetry-operator/target-allocator:0.164.0
     name: target-allocator
+  - image: ghcr.io/open-telemetry/opentelemetry-operator/telemetry-advisor:0.164.0
+    name: telemetry-advisor
   version: 0.164.0
   webhookdefinitions:
   - admissionReviewVersions:

@@ -1,0 +1,228 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  creationTimestamp: null
+  labels:
+    app.kubernetes.io/name: opentelemetry-operator
+  name: telemetryadvisors.opentelemetry.io
+spec:
+  group: opentelemetry.io
+  names:
+    kind: TelemetryAdvisor
+    listKind: TelemetryAdvisorList
+    plural: telemetryadvisors
+    singular: telemetryadvisor
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              evidence:
+                properties:
+                  includeSamples:
+                    type: boolean
+                type: object
+              ignore:
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              image:
+                type: string
+              model:
+                properties:
+                  credentialsSecret:
+                    minLength: 1
+                    type: string
+                  endpoint:
+                    minLength: 1
+                    type: string
+                  name:
+                    default: claude-sonnet-5-5
+                    minLength: 1
+                    type: string
+                  protocol:
+                    default: anthropic
+                    enum:
+                    - openai
+                    - anthropic
+                    type: string
+                required:
+                - credentialsSecret
+                - endpoint
+                type: object
+              protect:
+                default: {}
+                properties:
+                  bodyPatterns:
+                    default:
+                    - (?i)(error|fail|panic|exception|fatal|warn)
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  logTypes:
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  minSeverity:
+                    default: WARN
+                    enum:
+                    - TRACE
+                    - DEBUG
+                    - INFO
+                    - WARN
+                    - ERROR
+                    - FATAL
+                    type: string
+                  namespaces:
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  tracesWithErrors:
+                    type: boolean
+                type: object
+              sampling:
+                default: {}
+                properties:
+                  percent:
+                    default: 1
+                    format: int32
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                  window:
+                    default: 6h
+                    format: duration
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                    type: string
+                type: object
+              selector:
+                properties:
+                  matchExpressions:
+                    items:
+                      properties:
+                        key:
+                          type: string
+                        operator:
+                          type: string
+                        values:
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              signals:
+                items:
+                  enum:
+                  - logs
+                  - traces
+                  type: string
+                maxItems: 2
+                type: array
+                x-kubernetes-list-type: set
+            type: object
+          status:
+            properties:
+              collectors:
+                items:
+                  properties:
+                    conflict:
+                      type: string
+                    findings:
+                      format: int32
+                      type: integer
+                    lastAnalysis:
+                      format: date-time
+                      type: string
+                    name:
+                      type: string
+                    recordsSampled:
+                      format: int64
+                      type: integer
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              conditions:
+                items:
+                  properties:
+                    lastTransitionTime:
+                      format: date-time
+                      type: string
+                    message:
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: null
+  storedVersions: null

@@ -1,0 +1,21 @@
+# One of 'breaking', 'deprecation', 'new_component', 'enhancement', 'bug_fix'
+change_type: new_component
+
+# The name of the component, or a single word describing the area of concern, (e.g. collector, target allocator, auto-instrumentation, opamp, github action)
+component: telemetry policy
+
+# A brief description of the change. Surround your text with quotes ("") if it needs to start with a backtick (`).
+note: Add the TelemetryPolicy CRD, which adds filter and transform processors to the configuration of the collectors it selects.
+
+# One or more tracking issues related to the change
+issues: [0]
+
+# (Optional) One or more lines of additional information to render under the primary note.
+# These lines will be padded with 2 spaces and then inserted directly into the document.
+# Use pipe (|) for multiline entries.
+subtext: |
+  A TelemetryPolicy matches the log records or spans of the collectors it names or selects in its namespace,
+  and drops them or removes attributes from log records. The operator renders each policy into a filter or
+  transform processor, adds it to the matching pipelines of each selected collector, and reports in the
+  policy's status, per collector, whether it was applied.
+  Reconciliation is disabled by default. Enable it with the `--feature-gates=+operator.telemetrypolicy` feature gate.
