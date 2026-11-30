@@ -147,7 +147,20 @@ func TestTelemetryAdvisor_DefaultsApplied(t *testing.T) {
 	assert.Equal(t, v1alpha1.DefaultAdvisorSamplingWindow, got.Spec.Sampling.Window.Duration)
 	assert.Equal(t, "WARN", got.Spec.Protect.MinSeverity)
 	assert.Equal(t, []string{"(?i)(error|fail|panic|exception|fatal|warn)"}, got.Spec.Protect.BodyPatterns)
+	assert.Equal(t, []string{"audit"}, got.Spec.Protect.LogTypes)
 	assert.Nil(t, got.Spec.Model)
+}
+
+func TestTelemetryAdvisor_EmptyLogTypesStayEmpty(t *testing.T) {
+	const name = "telemetryadvisor-no-log-types"
+	require.NoError(t, createUnstructuredTelemetryAdvisor(t, name, map[string]any{
+		"protect": map[string]any{"logTypes": []any{}},
+	}))
+
+	got := &v1alpha1.TelemetryAdvisor{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Name: name, Namespace: "default"}, got))
+	assert.NotNil(t, got.Spec.Protect.LogTypes, "an explicitly empty list is not defaulted")
+	assert.Empty(t, got.Spec.Protect.LogTypes)
 }
 
 func TestTelemetryAdvisor_ModelDefaultsApplied(t *testing.T) {

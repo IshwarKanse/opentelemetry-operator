@@ -122,7 +122,8 @@ func TestRules_ExclusionsSeverityRegex(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.minSeverity, func(t *testing.T) {
-			rules, err := FromSpec(v1alpha1.AdvisorProtect{MinSeverity: tt.minSeverity})
+			// No log type, so that the severity exclusion is the only one.
+			rules, err := FromSpec(v1alpha1.AdvisorProtect{MinSeverity: tt.minSeverity, LogTypes: []string{}})
 			require.NoError(t, err)
 
 			exclusions := rules.Exclusions(true)
@@ -143,6 +144,7 @@ func TestRules_ExclusionsBodyPatterns(t *testing.T) {
 	rules, err := FromSpec(v1alpha1.AdvisorProtect{
 		MinSeverity:  "WARN",
 		BodyPatterns: []string{"(?i)(error|fail)", "timeout"},
+		LogTypes:     []string{},
 	})
 	require.NoError(t, err)
 
@@ -270,6 +272,35 @@ func TestFromSpec_DefaultBodyPatterns(t *testing.T) {
 	rules, err = FromSpec(v1alpha1.AdvisorProtect{MinSeverity: "WARN", BodyPatterns: []string{}})
 	require.NoError(t, err)
 	assert.Empty(t, rules.BodyPatterns)
+}
+
+func TestFromSpec_DefaultLogTypes(t *testing.T) {
+	audit := func() (pcommon.Resource, plog.LogRecord) {
+		logs := plog.NewLogs()
+		rl := logs.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr(LogTypeAttribute, "audit")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.Body().SetStr("verdict=allow, severity=alert, direction=to-lport: tcp")
+		return rl.Resource(), lr
+	}
+
+	// A spec that leaves logTypes unset gets the CRD default: audit records are protected.
+	rules, err := FromSpec(v1alpha1.AdvisorProtect{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"audit"}, rules.LogTypes)
+	assert.True(t, rules.Log(audit()), "an audit record is protected by default")
+
+	// An explicitly empty list protects no log type.
+	rules, err = FromSpec(v1alpha1.AdvisorProtect{LogTypes: []string{}})
+	require.NoError(t, err)
+	assert.Empty(t, rules.LogTypes)
+	assert.False(t, rules.Log(audit()), "an explicitly empty list protects no log type")
+
+	// A list replaces the default.
+	rules, err = FromSpec(v1alpha1.AdvisorProtect{LogTypes: []string{"infrastructure"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"infrastructure"}, rules.LogTypes)
+	assert.False(t, rules.Log(audit()))
 }
 
 func TestFromSpec_Errors(t *testing.T) {

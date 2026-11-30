@@ -595,6 +595,38 @@ func TestLogs_MatchAndExclusionsNeverSelectProtected(t *testing.T) {
 	}
 }
 
+// ovnACLAuditLogs returns n OVN ACL audit lines as OpenShift Logging forwards them: the resource
+// attribute openshift.log.type is audit, and they have no namespace, container or severity.
+func ovnACLAuditLogs(n int) plog.Logs {
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("openshift.log.type", "audit")
+	records := rl.ScopeLogs().AppendEmpty().LogRecords()
+	for i := range n {
+		records.AppendEmpty().Body().SetStr(fmt.Sprintf(
+			`2026-11-30T10:%02d:%02d.%03dZ|%05d|acl_log(ovn_pinctrl0)|INFO|name="NP:shop:Ingress", verdict=allow, severity=alert, direction=to-lport: tcp,dl_src=0a:58:0a:80:02:01,nw_src=10.128.%d.%d,nw_dst=10.129.2.26,tp_src=%d,tp_dst=8080`,
+			i/60%60, i%60, i, 1000+i, i%4, i%250+1, 40000+i))
+	}
+	return logs
+}
+
+func TestLogs_AuditRecordsAreProtectedByDefault(t *testing.T) {
+	logs := ovnACLAuditLogs(300)
+
+	// An advisor that leaves spec.protect unset protects audit records: they make no finding.
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{})
+	require.NoError(t, err)
+	assert.Empty(t, Logs(logs, rules))
+
+	// The control: with no protected log type, the same records make a finding.
+	none, err := protect.FromSpec(v1alpha1.AdvisorProtect{LogTypes: []string{}})
+	require.NoError(t, err)
+	findings := Logs(logs, none)
+	require.Len(t, findings, 1)
+	assert.Equal(t, `^\S* verdict=allow, severity=alert, direction=to-lport: \S*\s*$`, bodyRegexOf(findings[0]))
+	assert.Equal(t, 300, findings[0].Records)
+}
+
 func TestLogs_ClampsShareAndBytes(t *testing.T) {
 	// The subsample reads every other record, and every other record is a long line of one
 	// template: scaled, it would hold more than all the bytes of the input.

@@ -113,7 +113,9 @@ type AdvisorProtect struct {
 	MinSeverity string `json:"minSeverity,omitempty"`
 
 	// LogTypes protects log records whose openshift.log.type is one of these values.
+	// Defaults to ["audit"]. An empty list protects no log type.
 	// +optional
+	// +kubebuilder:default={"audit"}
 	// +listType=set
 	LogTypes []string `json:"logTypes,omitempty"`
 

@@ -76,12 +76,18 @@ func TestPolicy_CarriesExclusions(t *testing.T) {
 	assert.Equal(t, f.Match, policy.Log.Match[:len(f.Match)])
 	assert.Equal(t, exclusions, policy.Log.Match[len(f.Match):])
 
-	last := policy.Log.Match[len(policy.Log.Match)-1]
-	assert.Equal(t, "severity_text", last.LogField)
-	assert.True(t, last.Negate)
-	assert.True(t, last.CaseInsensitive)
-	require.NotNil(t, last.Regex)
-	assert.Contains(t, *last.Regex, "error")
+	severity := policy.Log.Match[len(f.Match)]
+	assert.Equal(t, "severity_text", severity.LogField)
+	assert.True(t, severity.Negate)
+	assert.True(t, severity.CaseInsensitive)
+	require.NotNil(t, severity.Regex)
+	assert.Contains(t, *severity.Regex, "error")
+
+	// The default rules protect audit records, on the resource and on the record.
+	assert.Equal(t, []v1alpha1.Matcher{
+		{ResourceAttribute: "openshift.log.type", Exact: new("audit"), Negate: true},
+		{LogAttribute: "openshift.log.type", Exact: new("audit"), Negate: true},
+	}, policy.Log.Match[len(policy.Log.Match)-2:])
 }
 
 // TestPolicy_NamesThePolicyPerCollector: two collectors in one namespace with the same finding

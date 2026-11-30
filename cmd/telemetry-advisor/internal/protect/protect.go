@@ -34,6 +34,10 @@ const (
 // unset. An explicitly empty list protects nothing by body.
 var defaultBodyPatterns = []string{"(?i)(error|fail|panic|exception|fatal|warn)"}
 
+// defaultLogTypes is the CRD default of spec.protect.logTypes, used when the field is unset. An
+// explicitly empty list protects no log type.
+var defaultLogTypes = []string{"audit"}
+
 // minSeverities maps the values of spec.protect.minSeverity to severity numbers.
 var minSeverities = map[string]plog.SeverityNumber{
 	"TRACE": plog.SeverityNumberTrace,
@@ -91,8 +95,9 @@ type Rules struct {
 }
 
 // FromSpec returns the rules of a TelemetryAdvisor's spec.protect. An empty minSeverity is
-// WARN and an unset bodyPatterns is the CRD default, as the API server would default them. It
-// returns an error for an unknown minSeverity or a body pattern that does not compile.
+// WARN, and an unset bodyPatterns or logTypes is the CRD default, as the API server would default
+// them; an explicitly empty list stays empty. It returns an error for an unknown minSeverity or a
+// body pattern that does not compile.
 func FromSpec(p v1alpha1.AdvisorProtect) (Rules, error) {
 	minSeverity := p.MinSeverity
 	if minSeverity == "" {
@@ -116,9 +121,14 @@ func FromSpec(p v1alpha1.AdvisorProtect) (Rules, error) {
 		bodyPatterns = append(bodyPatterns, re)
 	}
 
+	logTypes := p.LogTypes
+	if logTypes == nil {
+		logTypes = defaultLogTypes
+	}
+
 	return Rules{
 		MinSeverity:      number,
-		LogTypes:         slices.Clone(p.LogTypes),
+		LogTypes:         slices.Clone(logTypes),
 		Namespaces:       slices.Clone(p.Namespaces),
 		BodyPatterns:     bodyPatterns,
 		TracesWithErrors: p.TracesWithErrors == nil || *p.TracesWithErrors,
