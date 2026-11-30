@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -334,6 +335,7 @@ func TestPass_ModelErrorFallsBackToRuleBasedText(t *testing.T) {
 }
 
 func TestPass_TighterRegexAdopted(t *testing.T) {
+	template := `^GET /healthz 200 \S* kube-probe/1\.31\s*$`
 	tighter := `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`
 	srv := newModelServer(t, func(f map[string]any) (int, string) {
 		regex := ""
@@ -347,8 +349,9 @@ func TestPass_TighterRegexAdopted(t *testing.T) {
 
 	a.pass(context.Background())
 
+	// The model's regex narrows the template's; it does not replace it.
 	rec := probeRecommendation(t, c)
-	assertBodyRegex(t, rec, tighter)
+	assertBodyRegexes(t, rec, template, tighter)
 	assert.Equal(t, int64(600), rec.Spec.Replay.RecordsDropped)
 	assert.Contains(t, rec.Spec.Manifest, `\d\.\d{3}s`)
 
@@ -356,10 +359,12 @@ func TestPass_TighterRegexAdopted(t *testing.T) {
 	calls := srv.calls.Load()
 	a.pass(context.Background())
 	assert.Equal(t, calls, srv.calls.Load())
-	assertBodyRegex(t, probeRecommendation(t, c), tighter)
+	assertBodyRegexes(t, probeRecommendation(t, c), template, tighter)
 }
 
-func assertBodyRegex(t *testing.T, rec v1alpha1.TelemetryRecommendation, want string) {
+// assertBodyRegexes asserts the regexes of the body regex matchers of a recommendation's policy
+// that are not negated, in order.
+func assertBodyRegexes(t *testing.T, rec v1alpha1.TelemetryRecommendation, want ...string) {
 	t.Helper()
 	require.NotNil(t, rec.Spec.Policy.Log)
 	var regexes []string
@@ -368,31 +373,57 @@ func assertBodyRegex(t *testing.T, rec v1alpha1.TelemetryRecommendation, want st
 			regexes = append(regexes, *m.Regex)
 		}
 	}
-	assert.Equal(t, []string{want}, regexes)
+	assert.Equal(t, want, regexes)
+}
+
+// probeFinding returns the probe finding of the probe sample under rules.
+func probeFinding(t *testing.T, sample intake.Sample, rules protect.Rules) analyze.Finding {
+	t.Helper()
+	for _, f := range analyze.Logs(sample.Logs, rules) {
+		if f.Kind == analyze.KindProbe {
+			return f
+		}
+	}
+	require.FailNow(t, "no probe finding")
+	return analyze.Finding{}
+}
+
+// unseenProbeLines returns a log record of the probe sample's workload that the sample does not
+// hold: a failing probe, outside the probe finding's template.
+func unseenProbeLines() intake.Sample {
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("k8s.namespace.name", "ingress-nginx")
+	rl.Resource().Attributes().PutStr("k8s.container.name", "controller")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetSeverityText("INFO")
+	lr.SetSeverityNumber(plog.SeverityNumberInfo)
+	lr.Body().SetStr("GET /healthz 500 0.004s kube-probe/1.31")
+	return intake.Sample{Logs: logs}
 }
 
 func TestTighten(t *testing.T) {
 	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{})
 	require.NoError(t, err)
 	sample := intake.Sample{Logs: readProbeLogs(t)}
-	var probe analyze.Finding
-	for _, f := range analyze.Logs(sample.Logs, rules) {
-		if f.Kind == analyze.KindProbe {
-			probe = f
-		}
-	}
-	require.NotEmpty(t, probe.Fingerprint)
+	probe := probeFinding(t, sample, rules)
 	original := *probe.Match[len(probe.Match)-1].Regex
 
 	for _, tt := range []struct {
-		name, regex, want string
+		name, regex string
+		adopted     bool
+		dropped     int64
 	}{
-		{name: "narrower, same drops", regex: `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`, want: `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`},
-		{name: "narrower, fewer drops", regex: `^GET /healthz 200 0\.00[0-4]s`, want: `^GET /healthz 200 0\.00[0-4]s`},
-		{name: "broader drops more", regex: `^GET `, want: original},
-		{name: "drops nothing", regex: `^nothing matches this$`, want: original},
-		{name: "not RE2", regex: `^(?=GET)`, want: original},
-		{name: "too long", regex: "^GET /healthz" + strings.Repeat("x?", 500), want: original},
+		{name: "narrower, same drops", regex: `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`, adopted: true, dropped: 600},
+		{name: "narrower, fewer drops", regex: `^GET /healthz 200 0\.00[0-4]s`, adopted: true},
+		// A broader regex selects nothing outside the template: the template still applies.
+		{name: "broader, a prefix of the template", regex: `^GET /healthz`, adopted: true, dropped: 600},
+		{name: "broader, to the end of the line", regex: `^GET /healthz .*$`, adopted: true, dropped: 600},
+		{name: "broader, any request", regex: `^GET `, adopted: true, dropped: 600},
+		{name: "the template itself", regex: original, dropped: 600},
+		{name: "drops nothing", regex: `^nothing matches this$`, dropped: 600},
+		{name: "not RE2", regex: `^(?=GET)`, dropped: 600},
+		{name: "too long", regex: "^GET /healthz" + strings.Repeat("x?", 500), dropped: 600},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a, _ := newTestAnalyzer(t, newFakeClient(t, nil), intake.NewStore(time.Hour))
@@ -403,14 +434,79 @@ func TestTighten(t *testing.T) {
 
 			a.tighten(context.Background(), &it, sample, rules)
 
-			assert.Equal(t, tt.want, *it.Policy.Spec.Policy.Log.Match[len(probe.Match)-1].Regex)
+			// Whatever the model's regex, the policy keeps a failing probe that the sample does not
+			// hold, and that its template does not match.
+			unseen := replay.Run(context.Background(), it.Policy, unseenProbeLines(), rules)
+			assert.Equal(t, int64(1), unseen.RecordsIn)
+			assert.Zero(t, unseen.Dropped, "the policy drops a line outside its template")
+
+			match := it.Policy.Spec.Policy.Log.Match
+			assert.Equal(t, original, *match[len(probe.Match)-1].Regex, "the template's regex stays")
+			if tt.adopted {
+				require.Len(t, match, len(policy.Spec.Policy.Log.Match)+1)
+				assert.Equal(t, v1alpha1.Matcher{LogField: "body", Regex: new(tt.regex)}, match[len(probe.Match)], "the model's regex follows the template's")
+				assert.Equal(t, policy.Spec.Policy.Log.Match[len(probe.Match):], match[len(probe.Match)+1:], "the exclusions follow")
+			} else {
+				assert.Equal(t, policy, it.Policy, "the policy is unchanged")
+			}
 			assert.True(t, it.Replay.Accepted)
-			if tt.want == original {
-				assert.Equal(t, int64(600), it.Replay.Dropped)
+			if tt.dropped != 0 {
+				assert.Equal(t, tt.dropped, it.Replay.Dropped)
+			} else {
+				assert.Positive(t, it.Replay.Dropped)
+				assert.Less(t, it.Replay.Dropped, int64(600))
 			}
 			assert.Equal(t, original, *probe.Match[len(probe.Match)-1].Regex, "the finding is unchanged")
 		})
 	}
+}
+
+func TestTighten_NoRoomForAnotherMatcher(t *testing.T) {
+	// 13 log types and a namespace make the probe's policy 32 matchers long, the most the CRD
+	// allows: there is no room for the model's regex.
+	spec := v1alpha1.AdvisorProtect{Namespaces: []string{"payments"}}
+	for i := range 13 {
+		spec.LogTypes = append(spec.LogTypes, fmt.Sprintf("type-%d", i))
+	}
+	rules, err := protect.FromSpec(spec)
+	require.NoError(t, err)
+	sample := intake.Sample{Logs: readProbeLogs(t)}
+	probe := probeFinding(t, sample, rules)
+	policy := candidate.Policy(probe, testCollector, testNamespace, rules)
+	require.Len(t, policy.Spec.Policy.Log.Match, 32)
+	it := publish.Item{Finding: probe, Policy: policy, Replay: replay.Run(context.Background(), policy, sample, rules)}
+	require.True(t, it.Replay.Accepted)
+	it.Describe = model.Response{Title: "t", Risk: model.RiskLow, Regex: `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`}
+
+	a, _ := newTestAnalyzer(t, newFakeClient(t, nil), intake.NewStore(time.Hour))
+	a.tighten(context.Background(), &it, sample, rules)
+
+	assert.Equal(t, policy, it.Policy, "the policy is unchanged")
+	_, err = candidate.Manifest(it.Policy, "rec")
+	assert.NoError(t, err)
+}
+
+func TestCarriedRegex(t *testing.T) {
+	rules, err := protect.FromSpec(v1alpha1.AdvisorProtect{})
+	require.NoError(t, err)
+	probe := probeFinding(t, intake.Sample{Logs: readProbeLogs(t)}, rules)
+	template := *probe.Match[len(probe.Match)-1].Regex
+	tighter := `^GET /healthz 200 \d\.\d{3}s kube-probe/1\.31$`
+	policy := candidate.Policy(probe, testCollector, testNamespace, rules)
+	rec := func(match []v1alpha1.Matcher) v1alpha1.TelemetryRecommendation {
+		return v1alpha1.TelemetryRecommendation{Spec: v1alpha1.TelemetryRecommendationSpec{Policy: v1alpha1.PolicySpec{Log: &v1alpha1.LogTarget{Match: match}}}}
+	}
+
+	narrowed, ok := withBodyRegex(policy, len(probe.Match), tighter)
+	require.True(t, ok)
+	assert.Equal(t, tighter, carriedRegex(rec(narrowed.Spec.Policy.Log.Match), probe), "the model's regex after the template's")
+	assert.Empty(t, carriedRegex(rec(policy.Spec.Policy.Log.Match), probe), "the template's regex alone")
+
+	// A policy whose model regex replaced the template's carries nothing: the template applies.
+	replaced := slices.Clone(policy.Spec.Policy.Log.Match)
+	replaced[len(probe.Match)-1] = v1alpha1.Matcher{LogField: "body", Regex: new(tighter)}
+	assert.Empty(t, carriedRegex(rec(replaced), probe))
+	assert.NotEqual(t, template, tighter)
 }
 
 func TestPass_KeyNeverLeaks(t *testing.T) {

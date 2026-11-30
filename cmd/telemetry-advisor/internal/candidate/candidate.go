@@ -177,6 +177,12 @@ func Manifest(p v1alpha1.TelemetryPolicy, recommendation string) (string, error)
 	return string(out), nil
 }
 
+// CheckMatchers returns an error when a target of the policy has more matchers than the CRD
+// allows, as Manifest does.
+func CheckMatchers(p v1alpha1.TelemetryPolicy) error {
+	return checkMatchers(p.Spec.Policy)
+}
+
 // checkMatchers returns an error when a target of the policy has more matchers than the CRD
 // allows, which exclusions for many protected log types or body patterns can cause.
 func checkMatchers(policy v1alpha1.PolicySpec) error {

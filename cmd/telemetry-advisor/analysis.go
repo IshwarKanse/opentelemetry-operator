@@ -397,9 +397,12 @@ func (a *analyzer) describe(ctx context.Context, adv v1alpha1.TelemetryAdvisor, 
 	return calls
 }
 
-// tighten tries the regex of an item's description in place of its finding's body regex. It
-// adopts the tighter policy only when its replay is publishable and drops no more records than
-// the item's policy; the replay, not the model, decides. Only log findings have a body regex.
+// tighten tries the regex of an item's description as a second body regex matcher, right after
+// its finding's body regex: the policy then selects only the records that both match, so it is
+// never broader than the finding's template, whatever regex the model returns. It adopts the
+// tighter policy only when it stays within the matchers the CRD allows, its replay is
+// publishable, and it drops no more records than the item's policy; the replay, not the model,
+// decides. Only log findings have a body regex.
 func (a *analyzer) tighten(ctx context.Context, item *publish.Item, sample intake.Sample, rules protect.Rules) {
 	regex := item.Describe.Regex
 	if regex == "" {
@@ -418,18 +421,21 @@ func (a *analyzer) tighten(ctx context.Context, item *publish.Item, sample intak
 		log.V(1).Info("ignoring the model's regex: it is not RE2", "error", err.Error())
 		return
 	}
-	index := len(item.Finding.Match) - 1
-	tighter, ok := withBodyRegex(item.Policy, index, regex)
-	if !ok {
-		log.V(1).Info("ignoring the model's regex: the policy has no body regex to replace")
+	if template, ok := findingBodyRegex(item.Finding); ok && template == regex {
 		return
 	}
-	if *item.Policy.Spec.Policy.Log.Match[index].Regex == regex {
+	tighter, ok := withBodyRegex(item.Policy, len(item.Finding.Match), regex)
+	if !ok {
+		log.V(1).Info("ignoring the model's regex: the policy has no body regex to narrow")
+		return
+	}
+	if err := candidate.CheckMatchers(tighter); err != nil {
+		log.V(1).Info("ignoring the model's regex: the policy has no room for another matcher", "reason", err.Error())
 		return
 	}
 	res := a.replay(ctx, tighter, sample, rules)
 	if !publish.Publishable(res) || res.Dropped > item.Replay.Dropped {
-		log.V(1).Info("keeping the finding's regex", "reason", publish.RejectReason(res), "dropped", res.Dropped, "originalDropped", item.Replay.Dropped)
+		log.V(1).Info("keeping the finding's regex alone", "reason", publish.RejectReason(res), "dropped", res.Dropped, "originalDropped", item.Replay.Dropped)
 		return
 	}
 	log.V(1).Info("adopting the model's tighter regex", "dropped", res.Dropped, "originalDropped", item.Replay.Dropped)
@@ -437,35 +443,41 @@ func (a *analyzer) tighten(ctx context.Context, item *publish.Item, sample intak
 	item.Replay = res
 }
 
-// withBodyRegex returns a copy of policy whose log matcher at index, which must be a body regex
-// matcher, holds regex instead. The finding's matchers come first in a log policy, its body regex
-// last among them, so index is len(finding.Match)-1: the exclusions after it may also match the
-// body.
+// withBodyRegex returns a copy of policy with a body regex matcher of regex inserted at index,
+// right after the finding's body regex at index-1, which must be a body regex matcher. The
+// finding's matchers come first in a log policy, its body regex last among them, so index is
+// len(finding.Match): the exclusions after it may also match the body.
 func withBodyRegex(policy v1alpha1.TelemetryPolicy, index int, regex string) (v1alpha1.TelemetryPolicy, bool) {
+	if policy.Spec.Policy.Log == nil || index < 1 || index > len(policy.Spec.Policy.Log.Match) || !isBodyRegex(policy.Spec.Policy.Log.Match[index-1]) {
+		return policy, false
+	}
 	out := *policy.DeepCopy()
-	if out.Spec.Policy.Log == nil || index < 0 || index >= len(out.Spec.Policy.Log.Match) {
-		return policy, false
-	}
-	m := &out.Spec.Policy.Log.Match[index]
-	if !isBodyRegex(*m) {
-		return policy, false
-	}
-	m.Regex = &regex
+	out.Spec.Policy.Log.Match = slices.Insert(out.Spec.Policy.Log.Match, index, v1alpha1.Matcher{LogField: "body", Regex: &regex})
 	return out, true
 }
 
-// carriedRegex returns the body regex that the policy of an existing recommendation holds in
-// place of the finding's, or "" when it holds the finding's.
+// carriedRegex returns the model's body regex that the policy of an existing recommendation holds
+// right after the finding's body regex, or "" when it holds none, or when its finding's body
+// regex is not the finding's.
 func carriedRegex(rec v1alpha1.TelemetryRecommendation, f analyze.Finding) string {
-	index := len(f.Match) - 1
-	if rec.Spec.Policy.Log == nil || index < 0 || index >= len(rec.Spec.Policy.Log.Match) || !isBodyRegex(f.Match[index]) {
+	template, ok := findingBodyRegex(f)
+	index := len(f.Match)
+	if !ok || rec.Spec.Policy.Log == nil || index >= len(rec.Spec.Policy.Log.Match) {
 		return ""
 	}
-	m := rec.Spec.Policy.Log.Match[index]
-	if !isBodyRegex(m) || *m.Regex == *f.Match[index].Regex {
+	previous, m := rec.Spec.Policy.Log.Match[index-1], rec.Spec.Policy.Log.Match[index]
+	if !isBodyRegex(previous) || *previous.Regex != template || !isBodyRegex(m) || *m.Regex == template {
 		return ""
 	}
 	return *m.Regex
+}
+
+// findingBodyRegex returns the body regex of a finding, its last matcher, and whether it has one.
+func findingBodyRegex(f analyze.Finding) (string, bool) {
+	if len(f.Match) == 0 || !isBodyRegex(f.Match[len(f.Match)-1]) {
+		return "", false
+	}
+	return *f.Match[len(f.Match)-1].Regex, true
 }
 
 func isBodyRegex(m v1alpha1.Matcher) bool {
