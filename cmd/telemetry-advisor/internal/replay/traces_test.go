@@ -359,7 +359,7 @@ func TestRunTraces_SameCountsAsOneChunk(t *testing.T) {
 	rendered, err := telemetrypolicy.Render(policy)
 	require.NoError(t, err)
 	component, _, _ := strings.Cut(rendered.ProcessorID, "/")
-	config, _ := escapeDollars(rendered.Config).(map[string]any)
+	config, _ := telemetrypolicy.EscapeDollars(rendered.Config).(map[string]any)
 
 	var oneChunk int
 	_, err = forEachTraceChunk(sample, rules, ottlrun.MaxInputBytes, func(traceChunk) bool { oneChunk++; return true })

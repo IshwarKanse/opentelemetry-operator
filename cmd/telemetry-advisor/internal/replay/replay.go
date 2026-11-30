@@ -98,7 +98,7 @@ func Run(ctx context.Context, p v1alpha1.TelemetryPolicy, s intake.Sample, r pro
 	component, _, _ := strings.Cut(rendered.ProcessorID, "/")
 	// The overlay doubles every "$" for the collector's confmap, which ottlrun emulates, so the
 	// processor reads exactly what the renderer wrote.
-	config, _ := escapeDollars(rendered.Config).(map[string]any)
+	config, _ := telemetrypolicy.EscapeDollars(rendered.Config).(map[string]any)
 	if rendered.Signal == telemetrypolicy.SignalTraces {
 		return runTraces(ctx, res, component, config, s.Traces, r, ottlrun.MaxInputBytes)
 	}
@@ -194,29 +194,6 @@ func countOutput(output string, r protect.Rules) (records, protected int64, err 
 		}
 	}
 	return int64(logs.LogRecordCount()), protected, nil
-}
-
-// escapeDollars returns a copy of v in which every "$" of a string value is doubled, as the
-// overlay writes a processor into the collector configuration.
-func escapeDollars(v any) any {
-	switch value := v.(type) {
-	case string:
-		return strings.ReplaceAll(value, "$", "$$")
-	case map[string]any:
-		escaped := make(map[string]any, len(value))
-		for k, item := range value {
-			escaped[k] = escapeDollars(item)
-		}
-		return escaped
-	case []any:
-		escaped := make([]any, len(value))
-		for i, item := range value {
-			escaped[i] = escapeDollars(item)
-		}
-		return escaped
-	default:
-		return v
-	}
 }
 
 // truncate returns s cut to at most n characters, ending with an ellipsis when it is cut.
