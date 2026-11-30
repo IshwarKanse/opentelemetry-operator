@@ -401,6 +401,10 @@ func (g *logGroup) findings(totalBytes int64, scale func(int64) int64) []Finding
 		// the start (leading blanks), and a wildcard does not span a line break: such a pattern
 		// would make a wrong finding.
 		re, err := regexp.Compile(pattern)
+		if err == nil && strings.Contains(pattern, `\S*`) && hasEmbeddedCode(c.bodies) {
+			logger.V(1).Info("skipped a log pattern whose wildcard tokens hold key:code pairs", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template)
+			continue
+		}
 		if err != nil || !matchesAll(re, c.bodies) {
 			logger.V(1).Info("skipped a log pattern whose regex does not match all its records", "namespace", g.namespace, "container", g.container, "hasSeverityText", g.hasSeverityText, "template", template, "regex", pattern)
 			continue
@@ -511,6 +515,26 @@ func stringAttribute(v pcommon.Value, ok bool) string {
 		return ""
 	}
 	return v.AsString()
+}
+
+// embeddedCode matches a key=value or "key":value pair with a 1 to 3 digit value inside a token,
+// after a structural delimiter: one of , { ; & |.
+var embeddedCode = regexp.MustCompile(`[,{;&|]["']?[A-Za-z_][A-Za-z0-9_.\-]*["']?[=:]["']?-?\d{1,3}["']?(?:[,}\];&|]|$)`)
+
+// hasEmbeddedCode reports whether a token of a body that Drain or the masking may make a
+// wildcard holds a key=value pair with a small-integer value, such as "status":500 inside
+// compact JSON. A wildcard over such a token would merge the records of different codes, and
+// select any other code, which small integers elsewhere never are (classify): the pattern makes
+// no finding instead.
+func hasEmbeddedCode(bodies []string) bool {
+	for _, body := range bodies {
+		for _, token := range splitTokens(body) {
+			if s, _ := classify(token); (s.kind == drainSlot || s.kind == maskedSlot) && embeddedCode.MatchString(token) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func matchesAll(re *regexp.Regexp, bodies []string) bool {

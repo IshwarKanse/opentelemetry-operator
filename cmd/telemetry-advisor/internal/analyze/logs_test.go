@@ -627,6 +627,60 @@ func TestLogs_AuditRecordsAreProtectedByDefault(t *testing.T) {
 	assert.Equal(t, 300, findings[0].Records)
 }
 
+// compactJSONLines returns n INFO request lines in compact JSON, as logrus writes them: no
+// blank separates a field from the next, so the status and the latency are one token. With
+// codes, every 20th line has status 500 and the others 200; without, the lines have no status.
+func compactJSONLines(n int, codes bool) []rec {
+	return repeat(n, func(i int) rec {
+		status := ""
+		if codes {
+			status = `"status":200,`
+			if i%20 == 0 {
+				status = `"status":500,`
+			}
+		}
+		return rec{
+			namespace: "shop", container: "api", sevText: "INFO", sevNum: plog.SeverityNumberInfo,
+			body: fmt.Sprintf(`{"level":"info","msg":"request done",%s"latency":"%dms"}`, status, 5+i%40),
+		}
+	})
+}
+
+func TestLogs_EmbeddedCodesMakeNoFinding(t *testing.T) {
+	// A wildcard over a token that holds "status":200 or "status":500 would merge the 500 lines
+	// into the finding of the 200 lines, and select any other status: no finding.
+	logs := buildLogs(compactJSONLines(200, true)...)
+	assert.Empty(t, Logs(logs, defaultRules(t)))
+
+	// The control: the same layout without a status makes a finding.
+	findings := Logs(buildLogs(compactJSONLines(200, false)...), defaultRules(t))
+	require.Len(t, findings, 1)
+	assert.Equal(t, `^\{"level":"info","msg":"request \S*\s*$`, bodyRegexOf(findings[0]))
+	assert.Equal(t, 200, findings[0].Records)
+}
+
+func TestHasEmbeddedCode(t *testing.T) {
+	for _, tt := range []struct {
+		body string
+		want bool
+	}{
+		{body: `{"level":"info","msg":"request done","status":500,"latency":"12ms"}`, want: true},
+		{body: `GET /search?q=shoes&size=50 took 12ms`, want: true},
+		{body: `conn closed;code=1;reason=eof`, want: true},
+		{body: `{"level":"info","msg":"request done","latency":"12ms"}`},
+		// A bare small integer, or a key and a code alone in a token, is fixed: it stays literal.
+		{body: `GET /healthz 200 0.002s kube-probe/1.31`},
+		{body: `request done {"status":200}`},
+		// No delimiter before the key.
+		{body: `at Handler.java:12)`},
+		{body: `status=200 path=/x`},
+		// A value of four digits or more is no code.
+		{body: `{"msg":"done","port":8080}`},
+	} {
+		assert.Equal(t, tt.want, hasEmbeddedCode([]string{tt.body}), tt.body)
+	}
+}
+
 func TestLogs_ClampsShareAndBytes(t *testing.T) {
 	// The subsample reads every other record, and every other record is a long line of one
 	// template: scaled, it would hold more than all the bytes of the input.
