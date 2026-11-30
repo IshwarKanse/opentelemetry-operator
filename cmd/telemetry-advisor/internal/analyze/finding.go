@@ -102,7 +102,7 @@ type templatePart struct {
 
 // wildcardPart is a token that varies. Its regex, \S*, is one token: Drain splits on spaces, so a
 // position of a template is one token without blanks, and a wildcard that could span blanks would
-// let a pattern select longer lines with tokens inserted around it (R81).
+// let a pattern select longer lines with tokens inserted around it.
 func wildcardPart() templatePart {
 	return templatePart{text: wildcard, regex: `\S*`}
 }
@@ -126,7 +126,7 @@ func drainPart(token string) templatePart {
 }
 
 // joinParts returns the template of parts, joined by single spaces as Drain splits a body, and
-// its regex: anchored at the start, and at the end (R73), where it allows the blanks that Drain
+// its regex: anchored at the start, and at the end, where it allows the blanks that Drain
 // trims, such as a final line break; so a trailing "code 1" does not select "code 137". It
 // returns false when no part has literal text: such a regex would match nearly any body.
 func joinParts(parts []templatePart) (template, regex string, ok bool) {

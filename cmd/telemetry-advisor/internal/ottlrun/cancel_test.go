@@ -214,8 +214,8 @@ func TestRunPass_FinishedPassIsNeverOverBudget(t *testing.T) {
 	}
 }
 
-// TestRunPass_CallerCancelIsDistinguished covers C1.6: a cancelled caller must
-// not be reported as the engine running out of time.
+// TestRunPass_CallerCancelIsDistinguished: a cancelled caller must not be
+// reported as the engine running out of time.
 func TestRunPass_CallerCancelIsDistinguished(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	block := make(chan struct{})
@@ -237,8 +237,8 @@ func TestRunPass_CallerCancelIsDistinguished(t *testing.T) {
 	}
 }
 
-// TestRun_EngineBusyWhenSlotIsHeld covers C1.4: while one pass is still
-// running, another caller is told the engine is busy instead of queueing up.
+// TestRun_EngineBusyWhenSlotIsHeld: while one pass is still running, another
+// caller is told the engine is busy instead of queueing up.
 func TestRun_EngineBusyWhenSlotIsHeld(t *testing.T) {
 	setPassBudget(t, 10*time.Second)
 	setSlotWaitBudget(t, 50*time.Millisecond)
@@ -265,9 +265,9 @@ func TestRun_EngineBusyWhenSlotIsHeld(t *testing.T) {
 	waitEngineIdle(t, 2*time.Second)
 }
 
-// TestRun_UnconditionalCopyMetricIsContained covers C1.3/C1.7: a statement that
-// appends metrics the same statement then visits must end as a runtime error
-// within the budget, and its goroutine must exit on its own.
+// TestRun_UnconditionalCopyMetricIsContained: a statement that appends metrics
+// the same statement then visits must end as a runtime error within the
+// budget, and its goroutine must exit on its own.
 func TestRun_UnconditionalCopyMetricIsContained(t *testing.T) {
 	setPassBudget(t, 2*time.Second)
 	setHeapBudget(t, 16<<20, 2*time.Millisecond)
@@ -313,7 +313,7 @@ func copyMetricConfig() map[string]any {
 	}
 }
 
-// TestRun_TimeBudgetReleasesTheSlot covers C1.3/C1.4 from the time side: the
+// TestRun_TimeBudgetReleasesTheSlot covers containment from the time side: the
 // pass is given up on at its budget, and the goroutine it left behind still
 // stops on its own and hands the slot back.
 func TestRun_TimeBudgetReleasesTheSlot(t *testing.T) {
@@ -360,7 +360,7 @@ func doublingConfig(pairs int) map[string]any {
 	}
 }
 
-// TestRun_AttributeDoublingIsContained covers C1.7: doubling an attribute must
+// TestRun_AttributeDoublingIsContained: doubling an attribute must
 // trip a bound rather than grow until the process dies. It asserts through the
 // pass output, not only through the Result, because Run reports an aborted pass
 // from the guard alone: only consumeErr proves the wrapped span functions
@@ -451,7 +451,7 @@ func TestRun_ResourceContextIsNotCooperativelyCancellable(t *testing.T) {
 	waitEngineIdle(t, 10*time.Second)
 }
 
-// TestRun_OutputTooLarge covers C1.5, from both sides of the bound: the cheap
+// TestRun_OutputTooLarge covers the output bound from both sides: the cheap
 // proto size estimate and the marshaled document itself.
 func TestRun_OutputTooLarge(t *testing.T) {
 	full := run(t, "transform", SignalTraces, maskAndLenConfig, "spans.json")

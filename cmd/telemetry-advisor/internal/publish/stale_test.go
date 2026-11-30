@@ -44,7 +44,7 @@ func TestSync_ShortPassDoesNotStale(t *testing.T) {
 	p, rec := staleTarget(t, adv)
 	before := rec()
 
-	// Receiving for 14m59s is under min(15m, 6h): too short to call a finding gone (R58, R61).
+	// Receiving for 14m59s is under min(15m, 6h): too short to call a finding gone.
 	for range 3 {
 		require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, LogsWindow: 15*time.Minute - time.Second, SpansWindow: 15*time.Minute - time.Second, Receiving: 15*time.Minute - time.Second}))
 	}
@@ -118,4 +118,27 @@ func TestSync_OtherRejectionsStillStale(t *testing.T) {
 	require.NoError(t, p.Sync(context.Background(), adv, testCollector, []Item{rejected}, Scale{SamplePercent: 1, LogsWindow: 6 * time.Hour, SpansWindow: 6 * time.Hour, Receiving: 6 * time.Hour}))
 
 	assert.Equal(t, v1alpha1.RecommendationStateStale, rec().Status.State)
+}
+
+func TestSync_CapPressureDoesNotHoldStaleness(t *testing.T) {
+	// Under cap pressure the sample covers only the last minute, but the advisor has been
+	// receiving for hours: the pass can tell that a finding is gone.
+	adv := *advisor(testCollector)
+	p, rec := staleTarget(t, adv)
+	pressed := Scale{SamplePercent: 1, LogsWindow: time.Minute, SpansWindow: time.Minute, Receiving: 6 * time.Hour}
+
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, pressed))
+	assert.Equal(t, v1alpha1.RecommendationStateStale, rec().Status.State)
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, pressed))
+	assert.Empty(t, recommendations(t, p.Client))
+}
+
+func TestSync_UnknownReceivingHoldsStaleness(t *testing.T) {
+	adv := *advisor(testCollector)
+	p, rec := staleTarget(t, adv)
+	before := rec()
+
+	require.NoError(t, p.Sync(context.Background(), adv, testCollector, nil, Scale{SamplePercent: 1, LogsWindow: 6 * time.Hour, SpansWindow: 6 * time.Hour}))
+
+	assert.Equal(t, before.ResourceVersion, rec().ResourceVersion, "a zero Receiving fails closed")
 }

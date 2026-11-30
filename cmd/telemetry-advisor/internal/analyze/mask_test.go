@@ -34,7 +34,7 @@ func TestIsVariable(t *testing.T) {
 		"GET", "/healthz", "kube-probe/1.31", "v1.2.3", "1.2.3", "user-12", "id=12", "db-7",
 		"nginx-7d9f8c6b5-x2x4z", "deadbee", "-", "{}", "error:", "I1129", "Mozilla/5.0",
 		"/api/v1/orders/12345", `{"ts":"2026-11-29T10:00:00Z"}`, "12ab", "::",
-		// Integers of 1 to 3 digits stay literal: they are often status or exit codes (R70).
+		// Integers of 1 to 3 digits stay literal: they are often status or exit codes.
 		"200", "500", "404,", "7", "-5", "999",
 		// Units outside the list.
 		"512Mi", "7d", "3x",
@@ -71,7 +71,7 @@ func TestClassify(t *testing.T) {
 		{token: "ts=2026-11-29T10:00:00Z", slot: slot{kind: keyMaskedSlot, value: "ts="}, class: timeClass},
 		{token: "host:8080", slot: slot{kind: keyMaskedSlot, value: "host:"}, class: numberClass},
 		{token: "trace_id=4bf92f3577b34da6a3ce929d0e0e4736", slot: slot{kind: keyMaskedSlot, value: "trace_id="}, class: hexClass},
-		// Behind leading punctuation, which stays in the key part (R79).
+		// Behind leading punctuation, which stays in the key part.
 		{token: "(status=200)", slot: slot{kind: fixedSlot, value: "(status=200)"}},
 		{token: "[code=1]", slot: slot{kind: fixedSlot, value: "[code=1]"}},
 		{token: `"status=500"`, slot: slot{kind: fixedSlot, value: `"status=500"`}},
@@ -81,7 +81,7 @@ func TestClassify(t *testing.T) {
 		{token: `"took":1234,`, slot: slot{kind: keyMaskedSlot, value: `"took":`}, class: numberClass},
 		{token: `{"method":"GET",`, slot: slot{kind: drainSlot}},
 		{token: "(http://example.com)", slot: slot{kind: drainSlot}},
-		// Any leading ASCII punctuation but "_", "-" and "." (R82), and trailing punctuation on the
+		// Any leading ASCII punctuation but "_", "-" and ".", and trailing punctuation on the
 		// value.
 		{token: "|status=200|", slot: slot{kind: fixedSlot, value: "|status=200|"}},
 		{token: `,"status":500`, slot: slot{kind: fixedSlot, value: `,"status":500`}},
@@ -104,7 +104,7 @@ func TestClassify(t *testing.T) {
 
 func TestVariableClass_TimeLikeNumbers(t *testing.T) {
 	// Compact dates and epoch times are time-like, never restored, so that a template does not
-	// change from day to day (R79).
+	// change from day to day.
 	for _, token := range []string{"20261129", "19700101", "21001231", "1764412800", "0946684800", "1764412800123", "4133980799999"} {
 		assert.Equal(t, timeClass, variableClass(token), "%q", token)
 	}

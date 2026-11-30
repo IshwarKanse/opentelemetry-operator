@@ -196,7 +196,7 @@ func TestConfigMap_NoTapWithoutAdvisor(t *testing.T) {
 }
 
 // TestConfigMap_NoTapWithoutAdvisorController checks that the operator taps a collector only when
-// it runs the TelemetryAdvisor controller, which creates the Service the tap sends to (R47).
+// it runs the TelemetryAdvisor controller, which creates the Service the tap sends to.
 func TestConfigMap_NoTapWithoutAdvisorController(t *testing.T) {
 	setTelemetryAdvisorGate(t, true)
 	baseline, err := ConfigMap(logsPipelineParams(t))

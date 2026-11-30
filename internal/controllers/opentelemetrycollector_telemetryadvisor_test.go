@@ -111,7 +111,7 @@ func TestGetParams_TelemetryAdvisor(t *testing.T) {
 
 	t.Run("an operator that cannot manage Roles lists nothing", func(t *testing.T) {
 		// The TelemetryAdvisor controller does not run, so no advisor Service exists to tap
-		// toward (R47).
+		// toward.
 		setTelemetryAdvisorGate(t, true)
 		listed := false
 		cl := fake.NewClientBuilder().WithScheme(reconcilerTestScheme).

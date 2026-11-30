@@ -30,7 +30,7 @@ const (
 
 // restorable reports whether a value of the class is put back in a template when it is the same
 // in every record of a cluster: a code, such as "sqlstate 00000" or "hr 0x80004005", must not
-// become a wildcard that would select the other codes (R74). Times, UUIDs and addresses always
+// become a wildcard that would select the other codes. Times, UUIDs and addresses always
 // stay wildcards, so that a template does not change when they do.
 func (c valueClass) restorable() bool {
 	return c == hexClass || c == numberClass
@@ -49,7 +49,7 @@ var (
 	hexToken  = regexp.MustCompile(`^(?:0[xX])?[0-9a-fA-F]{8,}$`)
 	// numberToken matches a number with a unit, with a decimal point, or of 4 digits or more.
 	// Integers of 1 to 3 digits are not variable: they are often status or exit codes, which a
-	// policy must not merge (R70).
+	// policy must not merge.
 	numberToken = regexp.MustCompile(`^(?:` +
 		`[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?i:ns|us|µs|ms|s|m|h|%|b|kb|kib|mb|mib|gb|gib)` +
 		`|[-+]?\d+\.\d+(?:[eE][-+]?\d+)?` +
@@ -74,7 +74,7 @@ const (
 	leadingPunctuation  = "\"'`([{<"
 	trailingPunctuation = "\"'`)]}>,;:.!?"
 	// keyPunctuation is what can come before the key of a key=value token: any ASCII
-	// punctuation but "_", "-" and ".", which can begin a key or a flag (R82).
+	// punctuation but "_", "-" and ".", which can begin a key or a flag.
 	keyPunctuation = "!\"#$%&'()*+,/:;<=>?@[\\]^`{|}~"
 	// valuePunctuation is what can come after the value of a key=value token: the same, less
 	// "%", a unit, and with ".", which can end a sentence.
@@ -91,11 +91,11 @@ func splitTokens(body string) []string {
 //   - An empty token (two spaces in a row) and a token that varies from record to record
 //     (variableClass) are masked: wildcards of the template whole, which \S* matches.
 //   - A small integer (isSmallInteger) is fixed: the layout holds its value, so that lines with
-//     different values are clustered apart and it is never made a wildcard (R70).
+//     different values are clustered apart and it is never made a wildcard.
 //   - A key=value or key:value token, also behind leading punctuation such as "(status=200)" or
-//     "|status=200|", is classified by its value without its trailing punctuation (R75, R79,
-//     R82): it is fixed when the value is a small integer, and masked after its key, punctuation
-//     included, when the value varies.
+//     "|status=200|", is classified by its value without its trailing punctuation: it is fixed
+//     when the value is a small integer, and masked after its key, punctuation included, when
+//     the value varies.
 //   - Any other token is Drain's to cluster.
 func classify(token string) (slot, valueClass) {
 	if token == "" {
@@ -157,7 +157,7 @@ func variableClass(token string) valueClass {
 
 // isTimeLikeNumber reports whether a string of digits is a compact date (yyyyMMdd) of the years
 // 1970 to 2100, or an epoch time in seconds (10 digits) or milliseconds (13 digits) of the years
-// 2000 to 2100. Such a value is a time, not a code: it is never restored in a template (R79).
+// 2000 to 2100. Such a value is a time, not a code: it is never restored in a template.
 func isTimeLikeNumber(core string) bool {
 	if strings.Trim(core, "0123456789") != "" {
 		return false

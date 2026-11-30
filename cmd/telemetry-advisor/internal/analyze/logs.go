@@ -85,8 +85,8 @@ func compareBools(a, b bool) int {
 //
 // Small integers (isSmallInteger), such as an HTTP status, are taken out of Drain's input too,
 // and the layout holds their values: lines with different values go to different Drains, so a
-// small integer is never made a wildcard, and "GET /x 200" and "GET /x 500" are two patterns
-// (R70). Left in Drain's input, an equal status would count for the similarity of two otherwise
+// small integer is never made a wildcard, and "GET /x 200" and "GET /x 500" are two patterns.
+// Left in Drain's input, an equal status would count for the similarity of two otherwise
 // unrelated request lines.
 type logGroup struct {
 	groupKey
@@ -108,7 +108,7 @@ type logCluster struct {
 	// their values, and which are Drain's.
 	shape []slot
 	// constants holds, at each masked position whose value is restorable (valueClass), the value
-	// while it is the same in every record of the cluster, and "" otherwise (R74).
+	// while it is the same in every record of the cluster, and "" otherwise.
 	constants []string
 	// regex is the body regex of a pattern (patterns).
 	regex   string
@@ -142,7 +142,7 @@ const (
 	// value in every record of the layout.
 	fixedSlot
 	// keyMaskedSlot is a key=value or key:value token whose value is masked: the key, then a
-	// wildcard (R75).
+	// wildcard.
 	keyMaskedSlot
 )
 
@@ -308,7 +308,7 @@ func newLogCluster(cluster *drain.LogCluster, shape []slot, tokens []string, cla
 
 // template returns the parts of the template of the cluster's records: Drain's template of their
 // tokens, with a wildcard at each masked position (after its key for a key=value token) unless
-// the value is a restorable constant, which stays (R74), and the value of each fixed slot. It
+// the value is a restorable constant, which stays, and the value of each fixed slot. It
 // returns false when Drain's template does not have one token per position of Drain's, as when
 // Drain trimmed a token of blanks away.
 func (c *logCluster) template() ([]templatePart, bool) {

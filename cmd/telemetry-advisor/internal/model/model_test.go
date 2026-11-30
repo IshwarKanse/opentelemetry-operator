@@ -550,7 +550,7 @@ func TestDescribe_RejectsMalformedReplies(t *testing.T) {
 func TestDescribe_RejectsUnknownField(t *testing.T) {
 	_, err := describeReply(t, ProtocolAnthropic, `{"title":"a","explanation":"b","risk":"Low","regex":"","owner":"team-a"}`)
 	require.Error(t, err)
-	// A fixed message: the field's name is model output and stays out of the error (R62c-2).
+	// A fixed message: the field's name is model output and stays out of the error.
 	assert.Equal(t, "model reply has fields other than title, explanation, risk, regex", err.Error())
 }
 

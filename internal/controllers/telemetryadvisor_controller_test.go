@@ -205,7 +205,7 @@ func TestTelemetryAdvisorReconciler_MembershipKeepsWorkloadFields(t *testing.T) 
 }
 
 // The advisor's Role allows reading the model credentials Secret only when the Secret is labeled
-// for the advisor (R41): whoever writes the advisor also chooses the endpoint the key is sent to.
+// for the advisor: whoever writes the advisor also chooses the endpoint the key is sent to.
 func TestTelemetryAdvisorReconciler_ModelSecretUnlabelled(t *testing.T) {
 	ns := startTelemetryAdvisorManager(t)
 	secret := newAdvisorTestSecret("model-key", ns, nil)

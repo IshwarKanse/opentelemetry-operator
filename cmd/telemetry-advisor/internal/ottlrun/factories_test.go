@@ -42,9 +42,9 @@ func assertSameFunctionSet[K any](t *testing.T, context string, defaults []ottl.
 	}
 }
 
-// TestGuardedFactoriesKeepTheDefaultFunctionSets covers C1.3's "keep the
-// standard function set identical": every context this engine overrides must
-// offer exactly the functions, and experimental flags, it offered before.
+// TestGuardedFactoriesKeepTheDefaultFunctionSets: wrapping the functions keeps
+// the standard function set identical, so every context this engine overrides
+// must offer exactly the functions, and experimental flags, it offered before.
 func TestGuardedFactoriesKeepTheDefaultFunctionSets(t *testing.T) {
 	assertSameFunctionSet(t, "transform/span", transformprocessor.DefaultSpanFunctions())
 	assertSameFunctionSet(t, "transform/spanevent", transformprocessor.DefaultSpanEventFunctions())

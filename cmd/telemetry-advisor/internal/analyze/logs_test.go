@@ -907,7 +907,7 @@ func TestLogs_Empty(t *testing.T) {
 func TestLogs_StatusCodesStayApart(t *testing.T) {
 	// The same request line with status 200 and with status 500: a status code is a 3-digit
 	// integer, which stays literal and is never made a wildcard, so the two are two findings, and
-	// the policy of the 200 lines keeps the 500 lines (R70). The durations and the large request
+	// the policy of the 200 lines keeps the 500 lines. The durations and the large request
 	// IDs are still masked.
 	var records []rec
 	for i := range 50 {
@@ -978,7 +978,7 @@ func linesOf(n int, line func(i int) string) []rec {
 
 func TestLogs_TrailingCodesStayApart(t *testing.T) {
 	// A code at the end of the line: the regex is anchored at the end too, so "code 1" does not
-	// select "code 137" (R73).
+	// select "code 137".
 	for _, tt := range []struct{ name, ok, other string }{
 		{name: "exit code", ok: "container exited with code 1", other: "container exited with code 137"},
 		{name: "gRPC code", ok: "finished call %d with code 1", other: "finished call %d with code 14"},
@@ -1011,7 +1011,7 @@ func TestLogs_TrailingCodesStayApart(t *testing.T) {
 
 func TestLogs_ConstantCodesAreRestored(t *testing.T) {
 	// A number or hex value that is the same in every record of a cluster is put back in the
-	// template, so the policy does not select the other values (R74). Times, UUIDs and addresses
+	// template, so the policy does not select the other values. Times, UUIDs and addresses
 	// stay wildcards.
 	for _, tt := range []struct {
 		name, line, regex, other string
@@ -1048,7 +1048,7 @@ func TestLogs_ConstantCodesAreRestored(t *testing.T) {
 
 func TestLogs_KeyValueStatusStaysApart(t *testing.T) {
 	// logfmt: a small-integer value stays literal and apart, a variable value is masked after its
-	// key (R75).
+	// key.
 	records := append(
 		linesOf(80, func(i int) string { return fmt.Sprintf("method=GET path=/x status=200 took=%dus", 1000+i) }),
 		linesOf(20, func(i int) string { return fmt.Sprintf("method=GET path=/x status=500 took=%dus", 1000+i) })...)
@@ -1070,8 +1070,8 @@ func TestLogs_KeyValueStatusStaysApart(t *testing.T) {
 }
 
 func TestLogs_PunctuatedKeyValueStaysApart(t *testing.T) {
-	// A key=value or key:value token behind leading punctuation is still classified by its value
-	// (R79): a small-integer value keeps the 200 and 500 lines apart.
+	// A key=value or key:value token behind leading punctuation is still classified by its
+	// value: a small-integer value keeps the 200 and 500 lines apart.
 	for _, tt := range []struct{ name, ok, other string }{
 		{name: "parentheses", ok: "request %d done (status=200)", other: "request %d done (status=500)"},
 		{name: "brackets", ok: "sync %d finished [code=1]", other: "sync %d finished [code=137]"},
@@ -1099,7 +1099,7 @@ func TestLogs_PunctuatedKeyValueStaysApart(t *testing.T) {
 
 func TestLogs_TimeLikeNumbersStableAcrossDays(t *testing.T) {
 	// A compact date and epoch times, constant within each pass: they stay wildcards, so the
-	// fingerprint does not change from one day to the next (R79).
+	// fingerprint does not change from one day to the next.
 	pass := func(day string, epoch int64) Finding {
 		logs := buildLogs(linesOf(40, func(i int) string {
 			return fmt.Sprintf("job %d finished on %s at %d (%d ms)", 100000+i, day, epoch, epoch*1000)
@@ -1134,8 +1134,8 @@ func assertEachDropsItsOwn(t *testing.T, logs plog.Logs, wantRecords int) {
 
 func TestLogs_WildcardStaysInItsToken(t *testing.T) {
 	// A wildcard is one token (\S*): a pattern of a shorter line does not select a longer one
-	// with a token inserted, here status=500 (R81). The keyed-only lines, which cluster by their
-	// layout (R80), are among the cases.
+	// with a token inserted, here status=500. The keyed-only lines, which cluster by their
+	// layout, are among the cases.
 	ts := func(i int) string { return fmt.Sprintf("2026-11-29T10:%02d:%02dZ", i/60, i%60) }
 	for _, tt := range []struct {
 		name         string
@@ -1181,7 +1181,7 @@ func TestLogs_WildcardStaysInItsToken(t *testing.T) {
 }
 
 func TestLogs_KeyedOnlyLines(t *testing.T) {
-	// Lines whose tokens are all key=value, fixed or masked, cluster by their layout (R80).
+	// Lines whose tokens are all key=value, fixed or masked, cluster by their layout.
 	for _, tt := range []struct {
 		name, regex string
 		line        func(i int) string
@@ -1208,7 +1208,7 @@ func TestLogs_KeyedOnlyLines(t *testing.T) {
 }
 
 func TestLogs_KeyValueBehindAnyPunctuation(t *testing.T) {
-	// Any leading run of ASCII punctuation but "_", "-" and "." is trimmed to find the key (R82).
+	// Any leading run of ASCII punctuation but "_", "-" and "." is trimmed to find the key.
 	for _, tt := range []struct{ name, ok, other string }{
 		{name: "pipes", ok: "req %d done |status=200|", other: "req %d done |status=500|"},
 		{name: "comma-led JSON", ok: `req %d done ,"status":200`, other: `req %d done ,"status":500`},

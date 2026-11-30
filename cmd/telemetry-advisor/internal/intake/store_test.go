@@ -240,7 +240,7 @@ func TestStore_SinceAfterCapEviction(t *testing.T) {
 
 	// The cap evicted a0 and a1: the log sample starts when the newest evicted batch arrived.
 	// The span sample is not shortened by the log cap: it starts when the store first received
-	// from the collector, and holds t0 (R72).
+	// from the collector, and holds t0.
 	assert.Equal(t, a1At, sample.LogsSince)
 	assert.Equal(t, []string{"a2", "a3"}, bodies(sample.Logs))
 	assert.Equal(t, a1At.Add(-time.Minute), sample.SpansSince)

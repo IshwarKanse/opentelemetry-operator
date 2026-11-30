@@ -226,7 +226,7 @@ func TestPass_PublishesRuleBasedRecommendations(t *testing.T) {
 	assert.NotContains(t, rec.Annotations, v1alpha1.AdvisorAnnotationDescribedFingerprint)
 	assert.Equal(t, int64(600), rec.Spec.Replay.RecordsDropped)
 	assert.Equal(t, int64(1000), rec.Spec.Evidence.RecordsSampled)
-	assert.Equal(t, "1m0s", rec.Spec.Evidence.Window, "a sample received just now covers the minimum (R58)")
+	assert.Equal(t, "1m0s", rec.Spec.Evidence.Window, "a sample received just now covers the minimum")
 	assert.Equal(t, testCollector+"-"+rec.Spec.Fingerprint, rec.Name)
 
 	var adv v1alpha1.TelemetryAdvisor
@@ -323,7 +323,7 @@ func TestPass_ModelErrorFallsBackToRuleBasedText(t *testing.T) {
 	assert.NotContains(t, rec.Annotations, v1alpha1.AdvisorAnnotationDescribedFingerprint)
 	assert.Contains(t, logs.String(), "model endpoint returned status 500")
 
-	// A pass after the backoff asks again (R62).
+	// A pass after the backoff asks again.
 	failing.Store(false)
 	calls := srv.calls.Load()
 	for range describeBackoffPasses {
