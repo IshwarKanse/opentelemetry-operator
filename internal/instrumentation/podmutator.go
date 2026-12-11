@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1alpha1"
 	"github.com/open-telemetry/opentelemetry-operator/internal/config"
+	"github.com/open-telemetry/opentelemetry-operator/internal/rbac"
 	"github.com/open-telemetry/opentelemetry-operator/internal/webhook/podmutation"
 )
 
@@ -34,6 +36,7 @@ type instPodMutator struct {
 	Logger      logr.Logger
 	Recorder    events.EventRecorder
 	config      config.Config
+	reviewer    rbac.SAReviewer
 }
 
 type instrumentationWithContainers struct {
@@ -207,7 +210,7 @@ func (langInsts *languageInstrumentations) setLanguageSpecificContainers(ns, pod
 
 var _ podmutation.PodMutator = (*instPodMutator)(nil)
 
-func NewMutator(logger logr.Logger, client client.Client, recorder events.EventRecorder, cfg config.Config) podmutation.PodMutator {
+func NewMutator(logger logr.Logger, client client.Client, recorder events.EventRecorder, cfg config.Config, reviewer rbac.SAReviewer) podmutation.PodMutator {
 	return &instPodMutator{
 		Logger: logger,
 		Client: client,
@@ -217,6 +220,7 @@ func NewMutator(logger logr.Logger, client client.Client, recorder events.EventR
 		},
 		Recorder: recorder,
 		config:   cfg,
+		reviewer: reviewer,
 	}
 }
 
@@ -422,6 +426,16 @@ func (pm *instPodMutator) getInstrumentationInstance(ctx context.Context, ns cor
 	var instNamespacedName types.NamespacedName
 	if instNamespace, instName, namespaced := strings.Cut(instValue, "/"); namespaced {
 		instNamespacedName = types.NamespacedName{Name: instName, Namespace: instNamespace}
+		// An Instrumentation named in another namespace carries that namespace's
+		// spec (including inline env values) into this pod. Gate a cross-namespace reference on the
+		// pod's ServiceAccount being authorized to read it; otherwise skip this injection rather
+		// than leaking the resource. The pod SA is the right subject: for a pod created by a
+		// Deployment the admission requester is the ReplicaSet controller, not the tenant.
+		if instNamespace != ns.Name && !pm.podSACanGetInstrumentation(ctx, ns.Name, pod.Spec.ServiceAccountName, instNamespacedName) {
+			pm.Logger.Info("skipping cross-namespace instrumentation injection: pod service account not authorized to get the referenced Instrumentation",
+				"instrumentation", instNamespacedName.String(), "pod-namespace", ns.Name, "serviceaccount", pod.Spec.ServiceAccountName)
+			return nil, nil
+		}
 	} else {
 		instNamespacedName = types.NamespacedName{Name: instValue, Namespace: ns.Name}
 	}
@@ -433,6 +447,31 @@ func (pm *instPodMutator) getInstrumentationInstance(ctx context.Context, ns cor
 	}
 
 	return otelInst, nil
+}
+
+// podSACanGetInstrumentation reports whether the pod's ServiceAccount is allowed to get the
+// referenced Instrumentation in its own namespace. It fails closed: a missing reviewer or a failed
+// SubjectAccessReview denies the cross-namespace reference rather than leaking the resource.
+func (pm *instPodMutator) podSACanGetInstrumentation(ctx context.Context, podNamespace, serviceAccount string, inst types.NamespacedName) bool {
+	if serviceAccount == "" {
+		serviceAccount = "default"
+	}
+	if pm.reviewer == nil {
+		return false
+	}
+	sar, err := pm.reviewer.CanAccessAsUser(ctx, rbac.ServiceAccountUserInfo(podNamespace, serviceAccount), &authorizationv1.ResourceAttributes{
+		Namespace: inst.Namespace,
+		Verb:      "get",
+		Group:     "opentelemetry.io",
+		Resource:  "instrumentations",
+		Name:      inst.Name,
+	}, nil)
+	if err != nil {
+		pm.Logger.Error(err, "failed to check cross-namespace authorization for instrumentation injection",
+			"serviceaccount", serviceAccount, "pod-namespace", podNamespace, "instrumentation", inst.String())
+		return false
+	}
+	return sar != nil && sar.Status.Allowed && !sar.Status.Denied
 }
 
 // recordNoInstrumentationAvailable records an Event on the pod that asked for auto-instrumentation when there is no

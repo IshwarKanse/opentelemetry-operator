@@ -17,12 +17,35 @@ import (
 
 const (
 	serviceAccountFmtStr = "system:serviceaccount:%s:%s"
+
+	// allServiceAccountsGroup is the group every ServiceAccount token belongs to; combined with a
+	// namespace it gives the per-namespace group system:serviceaccounts:<namespace>.
+	allServiceAccountsGroup = "system:serviceaccounts"
+	// authenticatedGroup is the group every authenticated request belongs to.
+	authenticatedGroup = "system:authenticated"
 )
+
+// ServiceAccountUserInfo returns the identity the API server assigns to a ServiceAccount's token:
+// its username plus the well-known groups every ServiceAccount token carries. Authorizing a
+// SubjectAccessReview with these groups (not the username alone) makes it honor RoleBindings written
+// to system:serviceaccounts, system:serviceaccounts:<namespace> or system:authenticated, which is how
+// cluster admins commonly grant ServiceAccount access; a User-only review would miss them.
+func ServiceAccountUserInfo(namespace, serviceAccount string) authenticationv1.UserInfo {
+	return authenticationv1.UserInfo{
+		Username: fmt.Sprintf(serviceAccountFmtStr, namespace, serviceAccount),
+		Groups: []string{
+			allServiceAccountsGroup,
+			fmt.Sprintf("%s:%s", allServiceAccountsGroup, namespace),
+			authenticatedGroup,
+		},
+	}
+}
 
 type SAReviewer interface {
 	CheckPolicyRules(ctx context.Context, serviceAccount, serviceAccountNamespace string, rules ...*rbacv1.PolicyRule) ([]*v1.SubjectAccessReview, error)
 	CheckPolicyRulesInNamespace(ctx context.Context, serviceAccount, serviceAccountNamespace, targetNamespace string, rules ...*rbacv1.PolicyRule) ([]*v1.SubjectAccessReview, error)
 	CanAccess(ctx context.Context, serviceAccount, serviceAccountNamespace string, res *v1.ResourceAttributes, nonResourceAttributes *v1.NonResourceAttributes) (*v1.SubjectAccessReview, error)
+	CanAccessAsUser(ctx context.Context, user authenticationv1.UserInfo, res *v1.ResourceAttributes, nonResourceAttributes *v1.NonResourceAttributes) (*v1.SubjectAccessReview, error)
 }
 
 var _ SAReviewer = &Reviewer{}
